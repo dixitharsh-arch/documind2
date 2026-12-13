@@ -1,0 +1,6 @@
+openai
+python-dotenv
+pypdf
+python-docx
+langchain-text-splitters
+pytest
