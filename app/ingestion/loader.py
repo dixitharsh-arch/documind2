@@ -1,13 +1,10 @@
 import csv
-import sys
-from pathlib import Path
-import sys
 from pathlib import Path
 
+import pdfplumber
 from docx import Document
-from pypdf import PdfReader
-from cleaner import clean_text
 
+from app.ingestion.cleaner import clean_text
 
 
 def make_unit(text, path, page=None):
@@ -15,12 +12,43 @@ def make_unit(text, path, page=None):
     return {"text": clean_text(text), "source": Path(path).name, "page": page}
 
 
+def format_table(rows):
+    """Write each row with its column names, so columns never mix."""
+    rows = [[" ".join((cell or "").split()) for cell in row] for row in rows]
+    if len(rows) < 2:
+        return " | ".join(rows[0]) if rows else ""
+    header, body = rows[0], rows[1:]
+    return "\n".join(
+        "; ".join(f"{name}: {value}" for name, value in zip(header, row) if value)
+        for row in body
+    )
+
+
+def page_text(page):
+    """Read a page top to bottom, handling tables separately."""
+    parts, top = [], 0
+    for table in sorted(page.find_tables(), key=lambda t: t.bbox[1]):
+        rows = table.extract()
+        if len(rows[0]) < 2:  # a one-column "table" is usually just a border box
+            continue
+        table_top, table_bottom = table.bbox[1], table.bbox[3]
+        if table_top > top:
+            above = page.crop((0, top, page.width, table_top))
+            parts.append(above.extract_text() or "")
+        parts.append(format_table(rows))
+        top = max(top, table_bottom)
+
+    if top < page.height:
+        parts.append(page.crop((0, top, page.width, page.height)).extract_text() or "")
+    return "\n".join(parts)
+
+
 def load_pdf(path):
-    reader = PdfReader(path)
-    return [
-        make_unit(page.extract_text() or "", path, number)
-        for number, page in enumerate(reader.pages, start=1)
-    ]
+    with pdfplumber.open(path) as pdf:
+        return [
+            make_unit(page_text(page), path, number)
+            for number, page in enumerate(pdf.pages, start=1)
+        ]
 
 
 def load_docx(path):
@@ -31,6 +59,7 @@ def load_docx(path):
 def load_txt(path):
     return [make_unit(Path(path).read_text(encoding="utf-8"), path)]
 
+
 def load_csv(path):
     with open(path, newline="", encoding="utf-8") as file:
         rows = csv.DictReader(file)
@@ -38,6 +67,8 @@ def load_csv(path):
             make_unit(", ".join(f"{k}: {v}" for k, v in row.items()), path)
             for row in rows
         ]
+
+
 LOADERS = {".pdf": load_pdf, ".docx": load_docx, ".txt": load_txt, ".csv": load_csv}
 
 
@@ -47,11 +78,3 @@ def load_document(path):
     if extension not in LOADERS:
         raise ValueError(f"Unsupported file type: {extension}")
     return LOADERS[extension](path)
-
-
-if __name__ == "__main__":
-    units = load_document(sys.argv[1])
-    print("Units:", len(units))
-    print("Empty units:", sum(1 for u in units if not u["text"]))
-    print("Preview:")
-    print(units[0]["text"][:300])

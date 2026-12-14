@@ -2,8 +2,8 @@ import hashlib
 import sys
 from pathlib import Path
 
-from chunker import STRATEGIES
-from loader import load_document
+from app.ingestion.chunker import STRATEGIES
+from app.ingestion.loader import load_document
 
 
 def file_hash(path):

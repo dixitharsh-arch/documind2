@@ -4,3 +4,11 @@ pypdf
 python-docx
 langchain-text-splitters
 pytest
+sentence-transformers
+qdrant-client
+groq 
+rank-bm25
+streamlit
+pdfplumber
+redis
+fakeredis
