@@ -56,6 +56,25 @@ def login_screen():
                     st.rerun()
 
 
+def describe(source, seconds, searched_for):
+    """A readable tag for where the answer came from, and whether the cache served it."""
+    if source == "new answer":
+        return False, f"🧠 New answer · {seconds:.1f}s · searched: {searched_for}"
+    if source == "exact":
+        kind = "exact match"
+    else:  # "semantic 0.96"
+        kind = f"similar question, similarity {source.split()[-1]}"
+    return True, f":green[⚡ **Cache hit** ({kind})] · {seconds:.2f}s · searched: {searched_for}"
+
+
+def show_cache_stats(slot):
+    """Count this chat's answers and how many the cache served."""
+    answers = [m for m in st.session_state.messages if m["role"] == "assistant"]
+    if answers:
+        hits = sum(1 for m in answers if m.get("cached"))
+        slot.metric("Cache hits", f"{hits} / {len(answers)}", help="Answers in this chat served from the cache")
+
+
 def show_sources(sources):
     """Let the user read exactly what the answer was based on."""
     with st.expander(f"Sources ({len(sources)} passages searched)"):
@@ -109,6 +128,8 @@ with st.sidebar:
         left, right = st.columns(2)
         left.metric("Files", len(documents))
         right.metric("Chunks", sum(d["chunks"] for d in documents))
+        cache_slot = st.empty()
+        show_cache_stats(cache_slot)
         for document in documents:
             name_col, remove_col = st.columns([5, 1])
             name_col.caption(f"{document['name']} · {document['chunks']} chunks")
@@ -142,6 +163,8 @@ for message in st.session_state.messages:
         st.markdown(message["text"])
         if message.get("sources"):
             show_sources(message["sources"])
+        if message.get("info"):
+            st.caption(message["info"])
 
 if not st.session_state.messages:
     st.caption("Try: “Summarise the main topics” or ask about a specific term.")
@@ -160,11 +183,12 @@ if question := st.chat_input("Ask about your documents"):
 
         st.markdown(result["answer"])
         show_sources(result["sources"])
-        seconds = time.perf_counter() - started
-        st.caption(f"{result['source']} · {seconds:.2f}s · searched: {result['searched_for']}")
+        cached, info = describe(result["source"], time.perf_counter() - started, result["searched_for"])
+        st.caption(info)
 
     st.session_state.questions.append(result["searched_for"])
     st.session_state.messages += [
         {"role": "user", "text": question},
-        {"role": "assistant", "text": result["answer"], "sources": result["sources"]},
+        {"role": "assistant", "text": result["answer"], "sources": result["sources"], "info": info, "cached": cached},
     ]
+    show_cache_stats(cache_slot)

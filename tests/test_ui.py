@@ -78,7 +78,7 @@ def test_asking_a_question_shows_the_answer_and_sources(env, monkeypatch):
 
     assert not app.exception
     assert app.chat_message[-1].markdown[0].value == "A fake answer."
-    assert "new answer" in app.chat_message[-1].caption[0].value
+    assert "New answer" in app.chat_message[-1].caption[0].value
     assert app.session_state["questions"] == ["How long does copyright last?"]
 
 
@@ -88,3 +88,23 @@ def test_an_expired_login_returns_to_the_login_screen(env, monkeypatch):
     assert [warning.value for warning in app.warning] == ["Your session ended. Please log in again."]
     assert [tab.label for tab in app.tabs] == ["Log in", "Create account"]
     assert "token" not in app.session_state
+
+
+def test_a_cache_hit_is_shown_on_the_answer_and_counted(env, monkeypatch):
+    app = open_app(env, monkeypatch, token=sign_up_with_a_document(env))
+
+    app.chat_input[0].set_value("How long does copyright last?").run()
+    assert "New answer" in app.chat_message[-1].caption[0].value
+    assert [m.value for m in app.sidebar.metric if m.label == "Cache hits"] == ["0 / 1"]
+
+    app.chat_input[0].set_value("How long does copyright last?").run()
+    assert not app.exception
+    hit = app.chat_message[-1].caption[0].value
+    assert "Cache hit" in hit and "exact match" in hit
+    assert [m.value for m in app.sidebar.metric if m.label == "Cache hits"] == ["1 / 2"]
+
+    # the tag is kept when the page redraws
+    app.run()
+    captions = [c.value for m in app.chat_message for c in m.caption]
+    assert any("Cache hit" in text for text in captions)
+    assert any("New answer" in text for text in captions)

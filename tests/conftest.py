@@ -27,7 +27,9 @@ class Env:
     def fake_llm(self):
         def create(**kwargs):
             self.model_calls.append(kwargs)
-            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="A fake answer."))])
+            is_rewrite = kwargs["messages"][0]["content"].startswith("Decide whether")
+            text = "SAME" if is_rewrite else "A fake answer."  # a real rewriter keeps complete questions
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text))])
 
         return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
