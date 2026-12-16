@@ -1,6 +1,65 @@
-# DocuMind 2.0
+# 📄 DocuMind 2.0
 
-Ask questions about your documents and get answers with file and page citations.
+**Ask your documents anything. Get answers you can check.**
+
+![Python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)
+![Streamlit](https://img.shields.io/badge/Streamlit-UI-FF4B4B?logo=streamlit&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-cache-DC382D?logo=redis&logoColor=white)
+![Qdrant](https://img.shields.io/badge/Qdrant-vectors-DC244C)
+![OpenAI](https://img.shields.io/badge/OpenAI-answers-412991?logo=openai&logoColor=white)
+
+DocuMind reads your PDF, DOCX, TXT and CSV files and answers questions about them.
+Every answer cites the **file and page** it came from, and the source passages are
+one click away, so you never have to trust the model blindly.
+
+## Why this exists
+
+A language model on its own makes things up. DocuMind makes it answer **only from
+your documents**, shows where each claim came from, and says
+*"I could not find the answer in the document."* when the document does not
+contain the answer.
+
+## See it work
+
+```text
+You:      what is plagiarism ?
+DocuMind: Plagiarism is presenting another person's words, ideas or work as
+          your own without proper credit. (sample.pdf, page 7)
+          Sources (4 passages searched)
+
+You:      define plagiarism ?
+DocuMind: (same answer, served from the semantic cache)
+          semantic 0.96 · cache hits 6/13 · searched: define plagiarism ?
+```
+
+The second question is worded differently but means the same thing, so the cache
+reuses the answer instead of paying for another model call.
+
+## What it can do
+
+```mermaid
+mindmap
+  root((DocuMind))
+    Ingest
+      PDF with tables
+      DOCX
+      TXT
+      CSV
+    Find
+      Dense search
+      BM25 keywords
+      Cross-encoder rerank
+      Neighbour chunks
+    Answer
+      Follow-up rewrite
+      Cited answers
+      OpenAI or Groq
+    Protect
+      Safe semantic cache
+      User accounts
+      Upload checks
+```
 
 ## Features
 
@@ -11,7 +70,8 @@ Ask questions about your documents and get answers with file and page citations.
 - Exact and semantic answer caching in Redis
 - Answers cite the file and page
 - Choice of language model: OpenAI (default) or Groq
-- REST API (FastAPI) alongside the Streamlit chat UI
+- REST API (FastAPI) with user accounts, where each user only sees their own documents
+- Streamlit chat UI
 
 ## Architecture
 
@@ -24,6 +84,7 @@ flowchart TB
         ST["Streamlit chat"]
         API["FastAPI /docs"]
     end
+    AUTH["Accounts and login, SQLite"]
     subgraph CORE["Pipeline"]
         ING["Ingestion"]
         RET["Retrieval and reranking"]
@@ -35,6 +96,7 @@ flowchart TB
         RD[("Redis cache")]
     end
     LLM["OpenAI or Groq"]
+    API --> AUTH
     ST --> ING
     API --> ING
     ING --> QD
@@ -91,10 +153,25 @@ sequenceDiagram
 ```
 
 The model is told to answer only from the passages, to cite the file and page,
-and to reply "I could not find the answer in the document." when the context
-does not contain the answer.
+to treat the passages as reference text and not as instructions, and to reply
+"I could not find the answer in the document." when the context does not contain
+the answer.
 
-## Retrieval: why four steps
+## Retrieval: the funnel
+
+Casting a wide net and then judging carefully works better than trusting one search.
+
+```mermaid
+flowchart TD
+    A["Your question"] --> B["Dense search: top 10"]
+    A --> C["BM25 keyword search: top 10"]
+    B --> D["Merge and remove duplicates: up to 20 candidates"]
+    C --> D
+    D --> E["Cross-encoder reranker scores each candidate"]
+    E --> F["Keep the best 3"]
+    F --> G["Add neighbouring chunks on the same page"]
+    G --> H["Context sent to the model"]
+```
 
 1. **Dense search** finds passages with a similar meaning, even with different words.
 2. **BM25** finds passages that share exact keywords, such as names and numbers.
@@ -161,23 +238,94 @@ flowchart TD
     MISS --> STORE["Store with a one hour expiry"]
 ```
 
-If Redis is down, the app keeps working and simply skips the cache.
+Why the extra checks: "advantages of X" and "disadvantages of X" scored 0.937
+similar, higher than a true paraphrase at 0.915. Similarity alone would have
+returned the wrong answer, so the threshold is 0.95 and a guard compares numbers
+and negation.
+
+## Accounts and security
+
+```mermaid
+stateDiagram-v2
+    [*] --> Anonymous
+    Anonymous --> LoggedIn: register or login
+    Anonymous --> Anonymous: wrong password gives 401
+    LoggedIn --> LoggedIn: upload, list, delete, ask
+    LoggedIn --> Anonymous: token expires after 8 hours
+```
+
+Every upload passes a series of checks before anything is indexed:
+
+```mermaid
+flowchart LR
+    U["Upload"] --> A{"Logged in?"}
+    A -- no --> R1["401"]
+    A -- yes --> B{"Allowed type?"}
+    B -- no --> R2["415"]
+    B -- yes --> C{"Under 20 MB?"}
+    C -- no --> R3["413"]
+    C -- yes --> D{"Text found?"}
+    D -- no --> R4["422"]
+    D -- yes --> E["Indexed in your own library"]
+```
+
+- Passwords are stored as salted scrypt hashes, never in plain text.
+- Each user has their own documents and search index. One user cannot list, ask
+  about or delete another user's documents (covered by tests).
+- A wrong email and a wrong password give the same error.
+- Any folder part of an uploaded file name is dropped.
+
+## When things go wrong
+
+| Situation | What happens |
+|---|---|
+| Redis is down | The app keeps working and skips the cache |
+| The document has no answer | The model replies "I could not find the answer in the document." |
+| The language model call fails | The API returns a clear 502 error, the chat shows the message |
+| A scanned PDF with no text | A clear message that OCR is not built yet |
+| Unsupported or oversized file | Rejected with 415 or 413 |
+| Two copies of the same file | Indexed once |
+
+## Design decisions
+
+| Decision | Why |
+|---|---|
+| Local embeddings and reranker | No per-search cost, and only the answer step needs a paid model |
+| Hybrid search plus a reranker | Neither search alone was good enough on my test questions |
+| Cache scoped by documents, model and prompt | An answer is never reused for the wrong file or an old prompt |
+| Similarity threshold 0.95 with a guard | Opposite questions can look similar to an embedding model |
+| `SAME` protocol in the rewriter | Rewriting every question broke the cache |
+| Provider switch in one small file | OpenAI and Groq share the same call shape, so changing provider is one setting |
+| SQLite for users | Zero setup for a project of this size, and easy to swap later |
+
+## How it was built
+
+```mermaid
+timeline
+    title How DocuMind grew
+    Foundations : Loaders and chunking : Local embeddings
+    Search : Dense and BM25 : Reranking : Neighbour chunks
+    Speed : Redis semantic cache : Safe-match checks
+    Product : Streamlit chat : FastAPI : User accounts
+```
 
 ## Tech stack
 
-Python, Streamlit, FastAPI, Qdrant (in memory), rank-bm25, sentence-transformers
-(`all-MiniLM-L6-v2`, `ms-marco-MiniLM-L-6-v2`), Redis, OpenAI or Groq for answers.
+Python, Streamlit, FastAPI, SQLite, Qdrant (in memory), rank-bm25,
+sentence-transformers (`all-MiniLM-L6-v2`, `ms-marco-MiniLM-L-6-v2`), Redis,
+OpenAI or Groq for answers.
 
 ## Project structure
 
 ```text
 app/
+  auth/         password hashing, login tokens, user accounts
   ingestion/    loaders, cleaning, chunking, pipeline
   embeddings/   local embedding model
   retrieval/    dense search, BM25, reranker
   generation/   prompts, answer and rewrite, model provider switch
   caching/      semantic cache rules and Redis cache
-  services/     document library used by the API
+  services/     per-user document library used by the API
   main.py       FastAPI app
 frontend/       Streamlit chat UI
 experiments/    retrieval evaluation and questions
@@ -190,23 +338,23 @@ tests/          automated tests
 brew install redis && brew services start redis
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env    # then add your own API key
+cp .env.example .env    # then add your own keys
 python -m streamlit run frontend/streamlit_app.py
 ```
 
 Passages from your documents are sent to the language model provider to write
 answers, so do not use private files with a hosted model.
 
-### Choosing the language model
+### Settings in `.env`
 
-Set these in `.env`:
+| Setting | Purpose |
+|---|---|
+| `OPENAI_API_KEY` | Key for OpenAI (default provider). Default model `gpt-6.1-terra`, override with `LLM_MODEL`. |
+| `LLM_PROVIDER=groq` and `GROQ_API_KEY` | Use Groq instead (free tier, rate limited). |
+| `JWT_SECRET` | Long random text that signs login tokens. Create one with `python -c "import secrets; print(secrets.token_hex(32))"`. |
 
-| Provider | Settings | Notes |
-|---|---|---|
-| OpenAI (default) | `OPENAI_API_KEY=...` | Paid. Default model `gpt-6.1-terra`, override with `LLM_MODEL`. |
-| Groq | `LLM_PROVIDER=groq` and `GROQ_API_KEY=...` | Free tier, rate limited. |
-
-Never commit `.env`. It is listed in `.gitignore`.
+Never commit `.env`. It is listed in `.gitignore`, as is `data/`, which holds
+the user database.
 
 ## API
 
@@ -214,24 +362,24 @@ Never commit `.env`. It is listed in `.gitignore`.
 python -m uvicorn app.main:app --reload
 ```
 
-Interactive docs are at http://127.0.0.1:8000/docs.
+Interactive docs are at http://127.0.0.1:8000/docs. Register or log in, copy the
+`access_token`, click **Authorize** and paste it. The document and question
+endpoints need this login.
 
-| Endpoint | What it does |
-|---|---|
-| `GET /health` | Status and number of loaded documents |
-| `POST /documents` | Upload a PDF, DOCX, TXT or CSV (max 20 MB) |
-| `GET /documents` | List loaded documents |
-| `DELETE /documents/{id}` | Remove a document |
-| `POST /ask` | Ask a question, get an answer with page citations |
-
-Uploads are checked for file type and size, and any folder part of the file name
-is dropped.
+| Endpoint | Login needed | What it does |
+|---|---|---|
+| `GET /health` | no | Status |
+| `POST /auth/register` | no | Create an account, returns a token |
+| `POST /auth/login` | no | Log in, returns a token |
+| `POST /documents` | yes | Upload a PDF, DOCX, TXT or CSV (max 20 MB) |
+| `GET /documents` | yes | List your documents |
+| `DELETE /documents/{id}` | yes | Remove one of your documents |
+| `POST /ask` | yes | Ask a question, get an answer with page citations |
 
 ## What I learned
 
-- **Similarity alone is unsafe for caching.** Opposite questions ("advantages" and
-  "disadvantages") scored 0.937, higher than a true paraphrase at 0.915, so the
-  cache threshold is 0.95 and a check compares numbers and negation.
+- **Similarity alone is unsafe for caching.** Opposite questions scored higher
+  than a true paraphrase, so the cache needs a guard.
 - **Flattened tables caused wrong answers.** Extracting cells separately fixed
   the cases I tested.
 - **A table can be split from its heading.** Also reading the neighbouring chunks
@@ -240,6 +388,8 @@ is dropped.
   questions unchanged and rewrites only follow-ups.
 - **Merging two searches is not enough.** Hybrid search lowered hit@1 until a
   reranker ordered the results.
+- **Tests with fake models are worth it.** They cost nothing, run in seconds, and
+  caught real mistakes such as one user seeing another's documents.
 
 ## Tests
 
@@ -249,14 +399,28 @@ python -m pytest tests -v
 
 The tests use fake models, so they cost nothing and need no API key.
 
-## Limitations and next steps
+## Limitations
 
-- The search index is held in memory and is lost on restart.
-- The API shares one document set between all callers. There is no login yet.
+- The Streamlit chat is not connected to the login. Only the API has accounts.
+- Documents and search indexes are held in memory and are lost on restart. Only
+  user accounts are saved.
+- Login has no rate limiting, and tokens last 8 hours and cannot be revoked
+  early. Do not expose the API to the internet as it is.
 - Scanned PDFs are not supported (no OCR).
 - Answer quality is not measured yet. Retrieval is measured on 18 questions from
   one document, so treat the numbers as a first check, not a benchmark.
 - Not containerised or deployed yet.
 
-Next: answer-quality evaluation (RAGAS), per-user login, persistent storage,
-Docker.
+## Roadmap
+
+- [x] Multi-format ingestion with table-aware PDF parsing
+- [x] Hybrid retrieval, reranking and neighbour expansion
+- [x] Query rewriting for follow-ups
+- [x] Safe semantic caching in Redis
+- [x] Streamlit chat with cited sources
+- [x] FastAPI backend with user accounts and per-user documents
+- [x] OpenAI and Groq provider switch
+- [ ] Connect the chat UI to the API and login
+- [ ] Persistent document storage
+- [ ] Answer-quality evaluation (RAGAS)
+- [ ] Docker and deployment
