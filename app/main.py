@@ -1,8 +1,12 @@
+import os
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from app.auth.security import create_token, hash_password, read_token, verify_password
+from app.auth.users import UserStore
 from app.generation.answer import answer, rewrite
 from app.generation.llm import get_llm
 from app.ingestion.loader import LOADERS
@@ -11,7 +15,38 @@ from app.services.library import Library
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
 app = FastAPI(title="DocuMind API", version="2.0")
-library = Library()
+libraries = {}  # user id -> that user's own Library
+bearer = HTTPBearer(auto_error=False)
+_users = None
+NO_SUCH_USER = hash_password("not-a-real-password")  # keeps login timing similar
+
+
+def get_users():
+    global _users
+    if _users is None:
+        _users = UserStore(os.getenv("DOCUMIND_DB", "data/users.db"))
+    return _users
+
+
+def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
+    user_id = read_token(credentials.credentials) if credentials else None
+    if user_id is None:
+        raise HTTPException(401, "Log in first.", headers={"WWW-Authenticate": "Bearer"})
+    return user_id
+
+
+def get_library(user_id: int = Depends(current_user)):
+    return libraries.setdefault(user_id, Library())
+
+
+class Credentials(BaseModel):
+    email: str = Field(pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$", max_length=254)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
 
 
 class AskRequest(BaseModel):
@@ -33,11 +68,29 @@ class AskResponse(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "documents": len(library.documents)}
+    return {"status": "ok"}
+
+
+@app.post("/auth/register", status_code=201, response_model=Token)
+def register(credentials: Credentials, users: UserStore = Depends(get_users)):
+    user_id = users.create(credentials.email, hash_password(credentials.password))
+    if user_id is None:
+        raise HTTPException(409, "That email is already registered.")
+    return Token(access_token=create_token(user_id))
+
+
+@app.post("/auth/login", response_model=Token)
+def login(credentials: Credentials, users: UserStore = Depends(get_users)):
+    found = users.find(credentials.email)
+    stored = found[1] if found else NO_SUCH_USER
+    correct = verify_password(credentials.password, stored)
+    if not found or not correct:
+        raise HTTPException(401, "Wrong email or password.")
+    return Token(access_token=create_token(found[0]))
 
 
 @app.post("/documents", status_code=201)
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(file: UploadFile = File(...), library: Library = Depends(get_library)):
     name = Path(file.filename or "").name  # drops any folder part of the name
     if Path(name).suffix.lower() not in LOADERS:
         raise HTTPException(415, f"Unsupported type. Use: {', '.join(LOADERS)}")
@@ -54,7 +107,7 @@ async def upload_document(file: UploadFile = File(...)):
 
 
 @app.get("/documents")
-def list_documents():
+def list_documents(library: Library = Depends(get_library)):
     return [
         {"id": document_id, "name": doc["name"], "chunks": len(doc["chunks"])}
         for document_id, doc in library.documents.items()
@@ -62,13 +115,13 @@ def list_documents():
 
 
 @app.delete("/documents/{document_id}", status_code=204)
-def delete_document(document_id: str):
+def delete_document(document_id: str, library: Library = Depends(get_library)):
     if not library.remove(document_id):
         raise HTTPException(404, "No such document.")
 
 
 @app.post("/ask", response_model=AskResponse)
-def ask(request: AskRequest, llm=Depends(get_llm)):
+def ask(request: AskRequest, llm=Depends(get_llm), library: Library = Depends(get_library)):
     if not library.documents:
         raise HTTPException(409, "Upload a document first.")
     try:
