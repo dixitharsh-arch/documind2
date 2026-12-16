@@ -4,12 +4,13 @@ import time
 from pathlib import Path
 
 import streamlit as st
-from groq import Groq
+
 from qdrant_client import QdrantClient
 from rank_bm25 import BM25Okapi
 
 from app.caching.redis_cache import RedisCache
-from app.generation.answer import MODEL, SYSTEM_PROMPT, answer, retrieve, rewrite
+from app.generation.answer import SYSTEM_PROMPT, answer, retrieve, rewrite
+from app.generation.llm import MODEL, get_llm
 from app.ingestion.pipeline import ingest
 from app.retrieval.dense import build_index
 from app.retrieval.hybrid import tokenize
@@ -94,6 +95,7 @@ with st.sidebar:
     left, right = st.columns(2)
     left.metric("Files", len(files))
     right.metric("Chunks", len(chunks))
+    st.caption(f"Model: {MODEL}")
     if st.button("Clear chat", width="stretch"):
         st.session_state.messages = []
         st.session_state.questions = []
@@ -119,7 +121,7 @@ if question := st.chat_input("Ask about your documents"):
         scope = (collection_id, sorted(f.name for f in files.values()), MODEL, SYSTEM_PROMPT)  # answers are reused only within this
         try:
             with st.spinner("Searching your documents..."):
-                llm = Groq()
+                llm = get_llm()
                 standalone = rewrite(llm, st.session_state.questions, question)
                 found = cache.get(standalone, scope)
                 if found:

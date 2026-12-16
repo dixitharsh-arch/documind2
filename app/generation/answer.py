@@ -1,18 +1,13 @@
-import os
 import sys
 
-from dotenv import load_dotenv
-from groq import Groq
 from qdrant_client import QdrantClient
 from rank_bm25 import BM25Okapi
 
+from app.generation.llm import complete, get_llm
 from app.ingestion.pipeline import ingest
 from app.retrieval.dense import build_index, search
 from app.retrieval.hybrid import keyword_search, tokenize
 from app.retrieval.reranker import rerank
-
-load_dotenv()
-MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-20b")
 
 SYSTEM_PROMPT = """Answer using ONLY the context.
 Cite the file and page after each point, like (notes.pdf, page 3).
@@ -55,15 +50,10 @@ def build_context(passages):
 
 
 def answer(llm, question, passages):
-    response = llm.chat.completions.create(
-        model=MODEL,
-        temperature=0,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"Context:\n{build_context(passages)}\n\nQuestion: {question}"},
-        ],
-    )
-    return response.choices[0].message.content
+    return complete(llm, [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": f"Context:\n{build_context(passages)}\n\nQuestion: {question}"},
+    ])
 
 
 def rewrite(llm, history, question):
@@ -71,22 +61,17 @@ def rewrite(llm, history, question):
     if not history:
         return question
     past = "\n".join(history[-3:])
-    response = llm.chat.completions.create(
-        model=MODEL,
-        temperature=0,
-        messages=[
-            {"role": "system", "content": "Decide whether the new question needs the earlier "
-             "questions to be understood. If it makes sense on its own, reply with the single "
-             "word SAME. Otherwise reply with a complete version of it. Never answer it."},
-            {"role": "user", "content": f"Earlier questions:\n{past}\n\nNew question: {question}"},
-        ],
-    )
-    rewritten = response.choices[0].message.content.strip()
+    rewritten = complete(llm, [
+        {"role": "system", "content": "Decide whether the new question needs the earlier "
+         "questions to be understood. If it makes sense on its own, reply with the single "
+         "word SAME. Otherwise reply with a complete version of it. Never answer it."},
+        {"role": "user", "content": f"Earlier questions:\n{past}\n\nNew question: {question}"},
+    ]).strip()
     return question if rewritten.upper().startswith("SAME") else rewritten
 
 
 if __name__ == "__main__":
-    llm = Groq()  # reads GROQ_API_KEY
+    llm = get_llm()
     chunks = ingest(sys.argv[1])
     store = QdrantClient(":memory:")
     build_index(store, chunks)
