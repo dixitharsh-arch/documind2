@@ -71,6 +71,7 @@ mindmap
 - Answers cite the file and page
 - Choice of language model: OpenAI (default) or Groq
 - REST API (FastAPI) with user accounts, where each user only sees their own documents
+- The API saves each user's documents on disk, so they survive a server restart
 - Streamlit chat UI
 
 ## Architecture
@@ -94,11 +95,13 @@ flowchart TB
         QD[("Qdrant vectors, in memory")]
         BM[("BM25 index, in memory")]
         RD[("Redis cache")]
+        DK[("Saved documents on disk")]
     end
     LLM["OpenAI or Groq"]
     API --> AUTH
     ST --> ING
     API --> ING
+    API --> DK
     ING --> QD
     ING --> BM
     ST --> RD
@@ -270,6 +273,8 @@ flowchart LR
 ```
 
 - Passwords are stored as salted scrypt hashes, never in plain text.
+- Uploaded documents are saved per user in `data/users/<user id>/`, in files named
+  by content hash, so a file name from a user never becomes part of a disk path.
 - Each user has their own documents and search index. One user cannot list, ask
   about or delete another user's documents (covered by tests).
 - A wrong email and a wrong password give the same error.
@@ -285,6 +290,8 @@ flowchart LR
 | A scanned PDF with no text | A clear message that OCR is not built yet |
 | Unsupported or oversized file | Rejected with 415 or 413 |
 | Two copies of the same file | Indexed once |
+| The server restarts | Documents load from disk, the search index is rebuilt on the first question |
+| A saved document file is damaged | That file is skipped, everyone else's documents still load |
 
 ## Design decisions
 
@@ -296,6 +303,7 @@ flowchart LR
 | Similarity threshold 0.95 with a guard | Opposite questions can look similar to an embedding model |
 | `SAME` protocol in the rewriter | Rewriting every question broke the cache |
 | Provider switch in one small file | OpenAI and Groq share the same call shape, so changing provider is one setting |
+| Save chunks as JSON, rebuild the index on demand | Simple and safe to restart, and several uploads in a row build the index only once |
 | SQLite for users | Zero setup for a project of this size, and easy to swap later |
 
 ## How it was built
@@ -306,7 +314,7 @@ timeline
     Foundations : Loaders and chunking : Local embeddings
     Search : Dense and BM25 : Reranking : Neighbour chunks
     Speed : Redis semantic cache : Safe-match checks
-    Product : Streamlit chat : FastAPI : User accounts
+    Product : Streamlit chat : FastAPI : User accounts : Saved documents
 ```
 
 ## Tech stack
@@ -325,7 +333,7 @@ app/
   retrieval/    dense search, BM25, reranker
   generation/   prompts, answer and rewrite, model provider switch
   caching/      semantic cache rules and Redis cache
-  services/     per-user document library used by the API
+  services/     per-user document library, saved to disk
   main.py       FastAPI app
 frontend/       Streamlit chat UI
 experiments/    retrieval evaluation and questions
@@ -351,10 +359,15 @@ answers, so do not use private files with a hosted model.
 |---|---|
 | `OPENAI_API_KEY` | Key for OpenAI (default provider). Default model `gpt-6.1-terra`, override with `LLM_MODEL`. |
 | `LLM_PROVIDER=groq` and `GROQ_API_KEY` | Use Groq instead (free tier, rate limited). |
+| `DOCUMIND_DATA` | Optional. Folder for saved documents, default `data`. |
 | `JWT_SECRET` | Long random text that signs login tokens. Create one with `python -c "import secrets; print(secrets.token_hex(32))"`. |
 
 Never commit `.env`. It is listed in `.gitignore`, as is `data/`, which holds
-the user database.
+the user database and the saved documents.
+
+**Privacy:** the text of uploaded documents is stored in `data/users/` on disk,
+unencrypted. If you delete `data/users.db`, also delete `data/users/`, or a new
+account could be given an old user's id and see that user's documents.
 
 ## API
 
@@ -389,7 +402,7 @@ endpoints need this login.
 - **Merging two searches is not enough.** Hybrid search lowered hit@1 until a
   reranker ordered the results.
 - **Tests with fake models are worth it.** They cost nothing, run in seconds, and
-  caught real mistakes such as one user seeing another's documents.
+  guard against serious mistakes such as one user seeing another's documents.
 
 ## Tests
 
@@ -402,8 +415,9 @@ The tests use fake models, so they cost nothing and need no API key.
 ## Limitations
 
 - The Streamlit chat is not connected to the login. Only the API has accounts.
-- Documents and search indexes are held in memory and are lost on restart. Only
-  user accounts are saved.
+- Saved document text on disk is not encrypted.
+- Search indexes are held in memory and rebuilt after a restart, so the first
+  question after a restart is slower.
 - Login has no rate limiting, and tokens last 8 hours and cannot be revoked
   early. Do not expose the API to the internet as it is.
 - Scanned PDFs are not supported (no OCR).
@@ -420,7 +434,7 @@ The tests use fake models, so they cost nothing and need no API key.
 - [x] Streamlit chat with cited sources
 - [x] FastAPI backend with user accounts and per-user documents
 - [x] OpenAI and Groq provider switch
+- [x] Persistent document storage
 - [ ] Connect the chat UI to the API and login
-- [ ] Persistent document storage
 - [ ] Answer-quality evaluation (RAGAS)
 - [ ] Docker and deployment
