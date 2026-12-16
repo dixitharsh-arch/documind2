@@ -29,12 +29,14 @@ DocuMind: Plagiarism is presenting another person's words, ideas or work as
           Sources (4 passages searched)
 
 You:      define plagiarism ?
-DocuMind: (same answer, served from the semantic cache)
-          semantic 0.96 · cache hits 6/13 · searched: define plagiarism ?
+DocuMind: (same answer)
+          ⚡ Cache hit (similar question, similarity 0.96) · searched: define plagiarism ?
 ```
 
 The second question is worded differently but means the same thing, so the cache
-reuses the answer instead of paying for another model call.
+reuses the answer instead of paying for another model call. Every answer in the
+chat carries a tag: **🧠 New answer** or a green **⚡ Cache hit**, and the sidebar
+counts how many answers in the current chat came from the cache.
 
 ## What it can do
 
@@ -67,29 +69,30 @@ mindmap
 - Table-aware PDF parsing
 - Hybrid retrieval (vector search and BM25) with cross-encoder reranking
 - Follow-up questions, rewritten into standalone questions
-- Exact and semantic answer caching in Redis
+- Exact and semantic answer caching in Redis, with a visible cache-hit tag on every answer
 - Answers cite the file and page
 - Choice of language model: OpenAI (default) or Groq
 - REST API (FastAPI) with user accounts, where each user only sees their own documents
-- The API saves each user's documents on disk, so they survive a server restart
-- Streamlit chat UI
+- Documents are saved on disk, so they survive a server restart
+- Streamlit chat with its own login screen, built as a client of the API
 
 ## Architecture
 
-Two interfaces share one pipeline. Embeddings and reranking run locally; only
-the answer step (and the follow-up rewrite) calls a hosted model.
+The Streamlit chat is a client of the FastAPI server, so everything it does, the
+API can do. Embeddings and reranking run locally; only the answer step (and the
+follow-up rewrite) calls a hosted model.
 
 ```mermaid
 flowchart TB
-    subgraph UI["Interfaces"]
-        ST["Streamlit chat"]
-        API["FastAPI /docs"]
-    end
-    AUTH["Accounts and login, SQLite"]
-    subgraph CORE["Pipeline"]
-        ING["Ingestion"]
-        RET["Retrieval and reranking"]
-        GEN["Answer generation"]
+    ST["Streamlit chat, with login screen"]
+    subgraph SERVER["FastAPI server"]
+        API["API endpoints"]
+        AUTH["Accounts and login, SQLite"]
+        subgraph CORE["Pipeline"]
+            ING["Ingestion"]
+            RET["Retrieval and reranking"]
+            GEN["Answer generation"]
+        end
     end
     subgraph STORE["Storage"]
         QD[("Qdrant vectors, in memory")]
@@ -98,15 +101,14 @@ flowchart TB
         DK[("Saved documents on disk")]
     end
     LLM["OpenAI or Groq"]
+    ST --> API
     API --> AUTH
-    ST --> ING
     API --> ING
+    API --> RET
+    API --> RD
     API --> DK
     ING --> QD
     ING --> BM
-    ST --> RD
-    ST --> RET
-    API --> RET
     RET --> QD
     RET --> BM
     RET --> GEN
@@ -135,11 +137,13 @@ flowchart LR
 ```mermaid
 sequenceDiagram
     actor U as User
-    participant A as App
+    participant C as Chat UI
+    participant A as API
     participant R as Redis cache
     participant S as Search
     participant M as Language model
-    U->>A: Question
+    U->>C: Question
+    C->>A: Ask, with the login token
     A->>M: Is it a follow-up? Rewrite if so
     M-->>A: Standalone question
     A->>R: Look up
@@ -152,7 +156,8 @@ sequenceDiagram
         M-->>A: Cited answer
         A->>R: Store answer
     end
-    A-->>U: Answer and sources
+    A-->>C: Answer, sources and cache status
+    C-->>U: Answer with a cache tag
 ```
 
 The model is told to answer only from the passages, to cite the file and page,
@@ -225,9 +230,10 @@ retrieval only, not answer quality.
 
 ## Caching
 
-A cached answer is reused only if it is safe. The cache key includes the
-documents, the model and the prompt, so changing any of them never returns an
-old answer.
+A cached answer is reused only if it is safe. The cache lives in the API, and its
+key includes the user, the user's documents, the model and the prompt, so
+changing any of them never returns an old answer, and one user never receives an
+answer cached for another.
 
 ```mermaid
 flowchart TD
@@ -299,7 +305,8 @@ flowchart LR
 |---|---|
 | Local embeddings and reranker | No per-search cost, and only the answer step needs a paid model |
 | Hybrid search plus a reranker | Neither search alone was good enough on my test questions |
-| Cache scoped by documents, model and prompt | An answer is never reused for the wrong file or an old prompt |
+| Cache in the API, scoped by user, documents, model and prompt | An answer is never reused for the wrong file, user or old prompt, and every client benefits |
+| Chat is a thin client of the API | One backend to test and secure, and a different front end can be added later |
 | Similarity threshold 0.95 with a guard | Opposite questions can look similar to an embedding model |
 | `SAME` protocol in the rewriter | Rewriting every question broke the cache |
 | Provider switch in one small file | OpenAI and Groq share the same call shape, so changing provider is one setting |
@@ -314,7 +321,7 @@ timeline
     Foundations : Loaders and chunking : Local embeddings
     Search : Dense and BM25 : Reranking : Neighbour chunks
     Speed : Redis semantic cache : Safe-match checks
-    Product : Streamlit chat : FastAPI : User accounts : Saved documents
+    Product : Streamlit chat : FastAPI : User accounts : Saved documents : Chat on the API
 ```
 
 ## Tech stack
@@ -335,7 +342,9 @@ app/
   caching/      semantic cache rules and Redis cache
   services/     per-user document library, saved to disk
   main.py       FastAPI app
-frontend/       Streamlit chat UI
+frontend/
+  api_client.py       small client for the API, used by the chat
+  streamlit_app.py    Streamlit chat with login screen
 experiments/    retrieval evaluation and questions
 tests/          automated tests
 ```
@@ -347,8 +356,19 @@ brew install redis && brew services start redis
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env    # then add your own keys
+```
+
+Start the API in one terminal and the chat in another:
+
+```bash
+# terminal 1
+python -m uvicorn app.main:app --reload
+
+# terminal 2
 python -m streamlit run frontend/streamlit_app.py
 ```
+
+Open the chat, create an account, upload a document and ask a question.
 
 Passages from your documents are sent to the language model provider to write
 answers, so do not use private files with a hosted model.
@@ -359,6 +379,7 @@ answers, so do not use private files with a hosted model.
 |---|---|
 | `OPENAI_API_KEY` | Key for OpenAI (default provider). Default model `gpt-6.1-terra`, override with `LLM_MODEL`. |
 | `LLM_PROVIDER=groq` and `GROQ_API_KEY` | Use Groq instead (free tier, rate limited). |
+| `DOCUMIND_API_URL` | Optional. Where the chat finds the API, default `http://127.0.0.1:8000`. |
 | `DOCUMIND_DATA` | Optional. Folder for saved documents, default `data`. |
 | `JWT_SECRET` | Long random text that signs login tokens. Create one with `python -c "import secrets; print(secrets.token_hex(32))"`. |
 
@@ -387,7 +408,7 @@ endpoints need this login.
 | `POST /documents` | yes | Upload a PDF, DOCX, TXT or CSV (max 20 MB) |
 | `GET /documents` | yes | List your documents |
 | `DELETE /documents/{id}` | yes | Remove one of your documents |
-| `POST /ask` | yes | Ask a question, get an answer with page citations |
+| `POST /ask` | yes | Ask a question, get an answer with page citations and whether the cache served it (`source`) |
 
 ## What I learned
 
@@ -401,6 +422,9 @@ endpoints need this login.
   questions unchanged and rewrites only follow-ups.
 - **Merging two searches is not enough.** Hybrid search lowered hit@1 until a
   reranker ordered the results.
+- **A fake model must behave like the real one.** My first fake rewriter answered
+  every call with the same text, which hid a working cache until I made it reply
+  `SAME` like the real one.
 - **Tests with fake models are worth it.** They cost nothing, run in seconds, and
   guard against serious mistakes such as one user seeing another's documents.
 
@@ -414,7 +438,8 @@ The tests use fake models, so they cost nothing and need no API key.
 
 ## Limitations
 
-- The Streamlit chat is not connected to the login. Only the API has accounts.
+- Accounts have no email verification or password reset.
+- The cache hit counter in the chat counts one chat session, not all time.
 - Saved document text on disk is not encrypted.
 - Search indexes are held in memory and rebuilt after a restart, so the first
   question after a restart is slower.
@@ -434,7 +459,7 @@ The tests use fake models, so they cost nothing and need no API key.
 - [x] Streamlit chat with cited sources
 - [x] FastAPI backend with user accounts and per-user documents
 - [x] OpenAI and Groq provider switch
+- [x] Chat UI connected to the API, with login
 - [x] Persistent document storage
-- [ ] Connect the chat UI to the API and login
 - [ ] Answer-quality evaluation (RAGAS)
 - [ ] Docker and deployment
