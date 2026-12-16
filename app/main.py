@@ -8,8 +8,9 @@ from pydantic import BaseModel, Field
 
 from app.auth.security import create_token, hash_password, read_token, verify_password
 from app.auth.users import UserStore
-from app.generation.answer import answer, rewrite
-from app.generation.llm import get_llm
+from app.caching.redis_cache import RedisCache
+from app.generation.answer import SYSTEM_PROMPT, answer, rewrite
+from app.generation.llm import MODEL, get_llm
 from app.ingestion.loader import LOADERS
 from app.services.library import Library
 
@@ -21,6 +22,7 @@ libraries = {}  # user id -> that user's own Library
 libraries_lock = threading.Lock()
 bearer = HTTPBearer(auto_error=False)
 _users = None
+_cache = None
 NO_SUCH_USER = hash_password("not-a-real-password")  # keeps login timing similar
 
 
@@ -29,6 +31,13 @@ def get_users():
     if _users is None:
         _users = UserStore(os.getenv("DOCUMIND_DB", "data/users.db"))
     return _users
+
+
+def get_cache():
+    global _cache
+    if _cache is None:
+        _cache = RedisCache()  # connects lazily, and a missing Redis only disables caching
+    return _cache
 
 
 def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
@@ -69,6 +78,7 @@ class Source(BaseModel):
 class AskResponse(BaseModel):
     answer: str
     searched_for: str
+    source: str  # "new answer", "exact" or "semantic 0.96"
     sources: list[Source]
 
 
@@ -127,18 +137,33 @@ def delete_document(document_id: str, library: Library = Depends(get_library)):
 
 
 @app.post("/ask", response_model=AskResponse)
-def ask(request: AskRequest, llm=Depends(get_llm), library: Library = Depends(get_library)):
+def ask(
+    request: AskRequest,
+    llm=Depends(get_llm),
+    library: Library = Depends(get_library),
+    cache: RedisCache = Depends(get_cache),
+    user_id: int = Depends(current_user),
+):
     if not library.documents:
         raise HTTPException(409, "Upload a document first.")
     try:
         standalone = rewrite(llm, request.earlier_questions, request.question)
-        passages = library.search(standalone)
-        reply = answer(llm, standalone, passages)
+        # Answers are reused only for the same user, documents, model and prompt.
+        scope = (user_id, sorted(library.documents), MODEL, SYSTEM_PROMPT)
+        found = cache.get(standalone, scope)
+        if found:
+            (reply, passages), source = found
+        else:
+            passages = library.search(standalone)
+            reply = answer(llm, standalone, passages)
+            cache.put(standalone, scope, (reply, passages))
+            source = "new answer"
     except Exception as error:
         raise HTTPException(502, f"The language model failed: {error}")
 
     return AskResponse(
         answer=reply,
         searched_for=standalone,
+        source=source,
         sources=[Source(file=p["source"], page=p["page"], text=p["text"][:400]) for p in passages],
     )

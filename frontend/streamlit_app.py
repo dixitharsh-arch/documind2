@@ -1,64 +1,132 @@
-import hashlib
-import tempfile
 import time
-from pathlib import Path
 
 import streamlit as st
 
-from qdrant_client import QdrantClient
-from rank_bm25 import BM25Okapi
-
-from app.caching.redis_cache import RedisCache
-from app.generation.answer import SYSTEM_PROMPT, answer, retrieve, rewrite
-from app.generation.llm import MODEL, get_llm
-from app.ingestion.pipeline import ingest
-from app.retrieval.dense import build_index
-from app.retrieval.hybrid import tokenize
-
-
-def file_hash(uploaded):
-    return hashlib.sha256(uploaded.getvalue()).hexdigest()
-
-
-def index_files(files):
-    """Build one private search index over all the uploaded files."""
-    chunks = []
-    for uploaded in files:
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / Path(uploaded.name).name
-            path.write_bytes(uploaded.getvalue())
-            chunks += ingest(path)
-
-    if not chunks:
-        return None
-
-    store = QdrantClient(":memory:")
-    build_index(store, chunks)
-    bm25 = BM25Okapi([tokenize(c["text"]) for c in chunks])
-    return chunks, store, bm25
-
-
-def show_sources(passages):
-    """Let the user read exactly what the answer was based on."""
-    with st.expander(f"Sources ({len(passages)} passages searched)"):
-        for p in passages:
-            page = f" · page {p['page']}" if p["page"] else ""
-            st.markdown(f"**{p['source']}{page}**")
-            st.text(p["text"][:400])
-
+from frontend.api_client import ApiError, DocuMindClient, make_http
 
 st.set_page_config(page_title="DocuMind", page_icon="📄", layout="centered")
 
-with st.sidebar:
+if "http" not in st.session_state:
+    st.session_state.http = make_http()
+
+
+def api_client():
+    return DocuMindClient(st.session_state.http, st.session_state.get("token"))
+
+
+def log_out(notice=None):
+    for key in ("token", "email", "messages", "questions", "handled"):
+        st.session_state.pop(key, None)
+    if notice:
+        st.session_state.notice = notice
+    st.rerun()
+
+
+def call_api(method, *args):
+    """Call the API. An expired login sends the user back to the login screen."""
+    try:
+        return getattr(api_client(), method)(*args)
+    except ApiError as error:
+        if error.status == 401:
+            log_out("Your session ended. Please log in again.")
+        raise
+
+
+def login_screen():
     st.title("📄 DocuMind")
     st.caption("Ask your documents. Get cited answers.")
+    if notice := st.session_state.pop("notice", None):
+        st.warning(notice)
+
+    log_in, sign_up = st.tabs(["Log in", "Create account"])
+    for tab, action, label in ((log_in, "login", "Log in"), (sign_up, "register", "Create account")):
+        with tab, st.form(action):
+            email = st.text_input("Email", key=f"{action}_email")
+            hint = "At least 8 characters" if action == "register" else None
+            password = st.text_input("Password", type="password", key=f"{action}_password", help=hint)
+            if st.form_submit_button(label):
+                client = api_client()
+                try:
+                    getattr(client, action)(email, password)
+                except ApiError as error:
+                    st.error(error.message)
+                else:
+                    st.session_state.token = client.token
+                    st.session_state.email = email.strip().lower()
+                    st.rerun()
+
+
+def show_sources(sources):
+    """Let the user read exactly what the answer was based on."""
+    with st.expander(f"Sources ({len(sources)} passages searched)"):
+        for source in sources:
+            page = f" · page {source['page']}" if source["page"] else ""
+            st.markdown(f"**{source['file']}{page}**")
+            st.text(source["text"])
+
+
+if not st.session_state.get("token"):
+    login_screen()
+    st.stop()
+
+st.session_state.setdefault("messages", [])
+st.session_state.setdefault("questions", [])
+handled = st.session_state.setdefault("handled", set())
+
+with st.sidebar:
+    st.title("📄 DocuMind")
+    st.caption(f"Signed in as {st.session_state.email}")
+    if st.button("Log out", width="stretch"):
+        log_out()
+
     uploads = st.file_uploader(
         "Upload documents",
         type=["pdf", "docx", "txt", "csv"],
         accept_multiple_files=True,
     )
+    for uploaded in uploads or []:
+        if uploaded.file_id in handled:  # each upload is sent only once
+            continue
+        handled.add(uploaded.file_id)
+        with st.spinner(f"Reading {uploaded.name}..."):
+            try:
+                result = call_api("upload", uploaded.name, uploaded.getvalue())
+            except ApiError as error:
+                st.error(f"{uploaded.name}: {error.message}")
+            else:
+                if result["duplicate"]:
+                    st.info(f"{uploaded.name} was already uploaded.")
 
-if not uploads:
+try:
+    documents = call_api("documents")
+except ApiError as error:
+    st.error(error.message)
+    st.stop()
+
+with st.sidebar:
+    if documents:
+        st.success("Ready")
+        left, right = st.columns(2)
+        left.metric("Files", len(documents))
+        right.metric("Chunks", sum(d["chunks"] for d in documents))
+        for document in documents:
+            name_col, remove_col = st.columns([5, 1])
+            name_col.caption(f"{document['name']} · {document['chunks']} chunks")
+            if remove_col.button("✕", key=f"remove_{document['id']}", help=f"Remove {document['name']}"):
+                try:
+                    call_api("delete", document["id"])
+                except ApiError as error:
+                    st.error(error.message)
+                else:
+                    st.session_state.messages = []
+                    st.session_state.questions = []
+                    st.rerun()
+        if st.button("Clear chat", width="stretch"):
+            st.session_state.messages = []
+            st.session_state.questions = []
+            st.rerun()
+
+if not documents:
     st.title("Chat with your documents")
     st.write("Upload one or more files in the sidebar to begin.")
     one, two, three = st.columns(3)
@@ -67,41 +135,7 @@ if not uploads:
     three.info("**Citations**\n\nPage numbers to check")
     st.stop()
 
-# Identical files share a hash, so duplicates are indexed only once.
-files = {}
-for f in uploads:
-    files.setdefault(file_hash(f), f)  # keep the first copy
-collection_id = "-".join(sorted(files))
-
-# A changed set of files gets a new index, chat and cache.
-if st.session_state.get("collection_id") != collection_id:
-    with st.spinner("Reading your documents..."):
-        st.session_state.index = index_files(files.values())
-    st.session_state.collection_id = collection_id
-    st.session_state.messages = []
-    st.session_state.questions = []
-    st.session_state.cache = RedisCache()
-
-if st.session_state.index is None:
-    st.error("No text found. A scanned PDF needs OCR, which we haven't built yet.")
-    st.stop()
-
-chunks, store, bm25 = st.session_state.index
-
-with st.sidebar:
-    st.success("Ready")
-    if len(files) < len(uploads):
-        st.warning("Skipped a duplicate file.")
-    left, right = st.columns(2)
-    left.metric("Files", len(files))
-    right.metric("Chunks", len(chunks))
-    st.caption(f"Model: {MODEL}")
-    if st.button("Clear chat", width="stretch"):
-        st.session_state.messages = []
-        st.session_state.questions = []
-        st.rerun()
-
-st.subheader(", ".join(f.name for f in files.values()))
+st.subheader(", ".join(d["name"] for d in documents))
 
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
@@ -117,31 +151,20 @@ if question := st.chat_input("Ask about your documents"):
 
     with st.chat_message("assistant"):
         started = time.perf_counter()
-        cache = st.session_state.cache
-        scope = (collection_id, sorted(f.name for f in files.values()), MODEL, SYSTEM_PROMPT)  # answers are reused only within this
         try:
             with st.spinner("Searching your documents..."):
-                llm = get_llm()
-                standalone = rewrite(llm, st.session_state.questions, question)
-                found = cache.get(standalone, scope)
-                if found:
-                    (reply, passages), source = found
-                else:
-                    passages = retrieve(standalone, chunks, store, bm25)
-                    reply = answer(llm, standalone, passages)
-                    cache.put(standalone, scope, (reply, passages))
-                    source = "new answer"
-        except Exception as error:
-            st.error(f"Something went wrong: {error}")
+                result = call_api("ask", question, st.session_state.questions[-3:])
+        except ApiError as error:
+            st.error(f"Something went wrong: {error.message}")
             st.stop()
 
-        st.markdown(reply)
-        show_sources(passages)
+        st.markdown(result["answer"])
+        show_sources(result["sources"])
         seconds = time.perf_counter() - started
-        st.caption(f"{source} · {seconds:.2f}s · cache hits {cache.hits}/{cache.lookups} · searched: {standalone}")
+        st.caption(f"{result['source']} · {seconds:.2f}s · searched: {result['searched_for']}")
 
-    st.session_state.questions.append(standalone)
+    st.session_state.questions.append(result["searched_for"])
     st.session_state.messages += [
         {"role": "user", "text": question},
-        {"role": "assistant", "text": reply, "sources": passages},
+        {"role": "assistant", "text": result["answer"], "sources": result["sources"]},
     ]
