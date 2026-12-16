@@ -1,4 +1,5 @@
 import os
+import threading
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
@@ -15,7 +16,9 @@ from app.services.library import Library
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
 app = FastAPI(title="DocuMind API", version="2.0")
+DATA_DIR = Path(os.getenv("DOCUMIND_DATA", "data"))
 libraries = {}  # user id -> that user's own Library
+libraries_lock = threading.Lock()
 bearer = HTTPBearer(auto_error=False)
 _users = None
 NO_SUCH_USER = hash_password("not-a-real-password")  # keeps login timing similar
@@ -36,7 +39,10 @@ def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bear
 
 
 def get_library(user_id: int = Depends(current_user)):
-    return libraries.setdefault(user_id, Library())
+    with libraries_lock:
+        if user_id not in libraries:
+            libraries[user_id] = Library(DATA_DIR / "users" / str(user_id))
+        return libraries[user_id]
 
 
 class Credentials(BaseModel):

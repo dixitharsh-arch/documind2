@@ -1,7 +1,9 @@
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
+from app import main as main_module
 from app.auth.users import UserStore
 from app.generation.llm import get_llm
 from app.main import app, get_users, libraries
@@ -17,12 +19,16 @@ def fake_llm():
     return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
 
-def setup_function():
+@pytest.fixture(autouse=True)
+def fresh_state(tmp_path, monkeypatch):
     global store
     store = UserStore(":memory:")
     libraries.clear()
+    monkeypatch.setattr(main_module, "DATA_DIR", tmp_path)  # tests never touch real data
     app.dependency_overrides[get_llm] = fake_llm
     app.dependency_overrides[get_users] = lambda: store
+    yield
+    libraries.clear()
 
 
 def register(email="a@example.com", password="correct-horse"):
@@ -123,3 +129,26 @@ def test_short_password_is_rejected():
 def test_password_is_never_stored_in_plain_text():
     register(password="correct-horse")
     assert "correct-horse" not in store.find("a@example.com")[1]
+
+
+def test_documents_survive_a_server_restart():
+    alice, bob = register("alice@example.com"), register("bob@example.com")
+    upload(alice)
+
+    libraries.clear()  # what a restart does to memory
+
+    assert [d["name"] for d in client.get("/documents", headers=alice).json()] == ["notes.txt"]
+    assert client.get("/documents", headers=bob).json() == []
+    answer = client.post("/ask", json={"question": "How long does copyright last?"}, headers=alice)
+    assert answer.status_code == 200
+    assert answer.json()["sources"][0]["file"] == "notes.txt"
+
+
+def test_deleted_documents_stay_deleted_after_a_restart():
+    me = register()
+    document_id = upload(me).json()["id"]
+    client.delete(f"/documents/{document_id}", headers=me)
+
+    libraries.clear()
+
+    assert client.get("/documents", headers=me).json() == []
