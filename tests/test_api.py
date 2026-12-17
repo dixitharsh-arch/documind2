@@ -175,3 +175,54 @@ def test_asking_still_works_when_redis_is_down(env):
 
     assert response.status_code == 200
     assert response.json()["source"] == "new answer"
+
+
+def wrong_login(email="a@example.com"):
+    return client.post("/auth/login", json={"email": email, "password": "wrong-password"})
+
+
+def right_login(email="a@example.com"):
+    return client.post("/auth/login", json={"email": email, "password": "correct-horse"})
+
+
+def test_five_wrong_passwords_lock_the_account_for_a_while():
+    register()
+    assert [wrong_login().status_code for _ in range(5)] == [401] * 5
+
+    locked = right_login()  # even the right password is refused while locked
+    assert locked.status_code == 429
+    assert "Too many attempts" in locked.json()["detail"]
+    assert int(locked.headers["Retry-After"]) > 0
+
+
+def test_other_accounts_are_not_affected_by_a_lock():
+    register("a@example.com")
+    register("b@example.com")
+    for _ in range(5):
+        wrong_login("a@example.com")
+
+    assert right_login("b@example.com").status_code == 200
+
+
+def test_a_good_login_resets_the_failure_count():
+    register()
+    for _ in range(4):
+        wrong_login()
+    assert right_login().status_code == 200
+
+    assert [wrong_login().status_code for _ in range(4)] == [401] * 4
+    assert right_login().status_code == 200
+
+
+def test_guessing_unknown_emails_is_limited_too():
+    assert [wrong_login("nobody@example.com").status_code for _ in range(5)] == [401] * 5
+    assert wrong_login("nobody@example.com").status_code == 429
+
+
+def test_one_address_cannot_create_unlimited_accounts():
+    for number in range(10):
+        response = client.post("/auth/register", json={"email": f"user{number}@example.com", "password": "correct-horse"})
+        assert response.status_code == 201
+
+    blocked = client.post("/auth/register", json={"email": "one-more@example.com", "password": "correct-horse"})
+    assert blocked.status_code == 429

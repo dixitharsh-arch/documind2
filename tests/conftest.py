@@ -38,6 +38,8 @@ class Env:
 def env(tmp_path, monkeypatch):
     environment = Env()
     libraries.clear()
+    main_module.login_limiter.clear()
+    main_module.register_limiter.clear()
     monkeypatch.setattr(main_module, "DATA_DIR", tmp_path)
     app.dependency_overrides[get_llm] = environment.fake_llm
     app.dependency_overrides[get_users] = lambda: environment.store

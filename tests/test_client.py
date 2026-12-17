@@ -56,3 +56,17 @@ def test_an_unreachable_server_gives_a_clear_message():
         DocuMindClient(http).documents()
 
     assert "Is it running" in problem.value.message
+
+
+def test_a_locked_account_gives_a_readable_message(env):
+    DocuMindClient(env.client).register("a@example.com", "correct-horse")
+
+    for _ in range(5):
+        with pytest.raises(ApiError):
+            DocuMindClient(env.client).login("a@example.com", "wrong-password")
+
+    with pytest.raises(ApiError) as problem:
+        DocuMindClient(env.client).login("a@example.com", "correct-horse")
+
+    assert problem.value.status == 429
+    assert "Too many attempts" in problem.value.message

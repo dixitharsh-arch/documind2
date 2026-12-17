@@ -2,10 +2,11 @@ import os
 import threading
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from app.auth.limits import RateLimiter
 from app.auth.security import create_token, hash_password, read_token, verify_password
 from app.auth.users import UserStore
 from app.caching.redis_cache import RedisCache
@@ -21,6 +22,8 @@ DATA_DIR = Path(os.getenv("DOCUMIND_DATA", "data"))
 libraries = {}  # user id -> that user's own Library
 libraries_lock = threading.Lock()
 bearer = HTTPBearer(auto_error=False)
+login_limiter = RateLimiter(limit=5, window=15 * 60)  # wrong passwords per account
+register_limiter = RateLimiter(limit=10, window=60 * 60)  # new accounts per IP address
 _users = None
 _cache = None
 NO_SUCH_USER = hash_password("not-a-real-password")  # keeps login timing similar
@@ -38,6 +41,12 @@ def get_cache():
     if _cache is None:
         _cache = RedisCache()  # connects lazily, and a missing Redis only disables caching
     return _cache
+
+
+def too_many_attempts(wait):
+    minutes = -(-wait // 60)  # round up
+    unit = "minute" if minutes == 1 else "minutes"
+    return HTTPException(429, f"Too many attempts. Try again in {minutes} {unit}.", headers={"Retry-After": str(wait)})
 
 
 def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
@@ -88,7 +97,13 @@ def health():
 
 
 @app.post("/auth/register", status_code=201, response_model=Token)
-def register(credentials: Credentials, users: UserStore = Depends(get_users)):
+def register(request: Request, credentials: Credentials, users: UserStore = Depends(get_users)):
+    address = request.client.host if request.client else "unknown"
+    wait = register_limiter.retry_after(address)
+    if wait:
+        raise too_many_attempts(wait)
+    register_limiter.record(address)
+
     user_id = users.create(credentials.email, hash_password(credentials.password))
     if user_id is None:
         raise HTTPException(409, "That email is already registered.")
@@ -97,11 +112,18 @@ def register(credentials: Credentials, users: UserStore = Depends(get_users)):
 
 @app.post("/auth/login", response_model=Token)
 def login(credentials: Credentials, users: UserStore = Depends(get_users)):
+    key = credentials.email.strip().lower()
+    wait = login_limiter.retry_after(key)
+    if wait:
+        raise too_many_attempts(wait)
+
     found = users.find(credentials.email)
     stored = found[1] if found else NO_SUCH_USER
     correct = verify_password(credentials.password, stored)
     if not found or not correct:
+        login_limiter.record(key)  # unknown emails count too, so nothing is revealed
         raise HTTPException(401, "Wrong email or password.")
+    login_limiter.reset(key)
     return Token(access_token=create_token(found[0]))
 
 
