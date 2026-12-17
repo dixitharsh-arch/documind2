@@ -1,0 +1,136 @@
+{
+  "model": "gpt-6.1-terra",
+  "averages": {
+    "faithfulness": 0.952,
+    "context_precision": 0.761,
+    "context_recall": 0.926
+  },
+  "results": [
+    {
+      "question": "What does Section 3(d) say?",
+      "pages": "24",
+      "faithfulness": 1.0,
+      "context_precision": 0.99999999995,
+      "context_recall": 1.0
+    },
+    {
+      "question": "How can inventors stop others copying their work?",
+      "pages": "18",
+      "faithfulness": 1.0,
+      "context_precision": 0.99999999995,
+      "context_recall": 1.0
+    },
+    {
+      "question": "What are the main categories of intellectual property?",
+      "pages": "17",
+      "faithfulness": 0.8888888888888888,
+      "context_precision": 0.6388888888675925,
+      "context_recall": 1.0
+    },
+    {
+      "question": "How long does copyright last in India?",
+      "pages": "18",
+      "faithfulness": 0.75,
+      "context_precision": 0.4499999999775,
+      "context_recall": 1.0
+    },
+    {
+      "question": "How long does a trademark registration last and can it be renewed?",
+      "pages": "19",
+      "faithfulness": 1.0,
+      "context_precision": 0.7499999999625,
+      "context_recall": 1.0
+    },
+    {
+      "question": "What three conditions must a trade secret meet?",
+      "pages": "19",
+      "faithfulness": 1.0,
+      "context_precision": 0.999999999975,
+      "context_recall": 1.0
+    },
+    {
+      "question": "Does India have a separate law for trade secrets?",
+      "pages": "20",
+      "faithfulness": 1.0,
+      "context_precision": 0.7222222221981481,
+      "context_recall": 1.0
+    },
+    {
+      "question": "What is the Patent Cooperation Treaty and does it give a world patent?",
+      "pages": "20",
+      "faithfulness": 1.0,
+      "context_precision": 0.6999999999766667,
+      "context_recall": 1.0
+    },
+    {
+      "question": "What are the main purposes of the PCT?",
+      "pages": "20",
+      "faithfulness": 1.0,
+      "context_precision": 0.7708333333140625,
+      "context_recall": 1.0
+    },
+    {
+      "question": "What is the difference between an exclusive and a non-exclusive patent licence?",
+      "pages": "20",
+      "faithfulness": 0.8333333333333334,
+      "context_precision": 0.49999999995,
+      "context_recall": 1.0
+    },
+    {
+      "question": "What are the levels of trademark distinctiveness from strongest to weakest?",
+      "pages": "21",
+      "faithfulness": 1.0,
+      "context_precision": 0.49999999995,
+      "context_recall": 0.3333333333333333
+    },
+    {
+      "question": "What happens to novelty if a researcher publishes a paper before filing a patent?",
+      "pages": "23",
+      "faithfulness": 1.0,
+      "context_precision": 0.99999999995,
+      "context_recall": 1.0
+    },
+    {
+      "question": "What is the difference between industrial property and copyright when it comes to registration?",
+      "pages": "18",
+      "faithfulness": 0.6666666666666666,
+      "context_precision": 0.699999999965,
+      "context_recall": 1.0
+    },
+    {
+      "question": "Why might a firm keep a formula as a trade secret instead of patenting it?",
+      "pages": "24",
+      "faithfulness": 1.0,
+      "context_precision": 0.9266666666481332,
+      "context_recall": 1.0
+    },
+    {
+      "question": "When must the request for examination of a patent be filed in India?",
+      "pages": "25",
+      "faithfulness": 1.0,
+      "context_precision": 0.8333333332916666,
+      "context_recall": 0.3333333333333333
+    },
+    {
+      "question": "When must the complete specification be filed after a provisional application?",
+      "pages": "27",
+      "faithfulness": 1.0,
+      "context_precision": 0.94999999997625,
+      "context_recall": 1.0
+    },
+    {
+      "question": "Why can a designer with only an Indian connection not use the Hague System?",
+      "pages": "27",
+      "faithfulness": 1.0,
+      "context_precision": 0.7499999999625,
+      "context_recall": 1.0
+    },
+    {
+      "question": "What is the term of an international design registration under the Hague System?",
+      "pages": "26",
+      "faithfulness": 1.0,
+      "context_precision": 0.49999999995,
+      "context_recall": 1.0
+    }
+  ]
+}

@@ -87,7 +87,7 @@ mindmap
 - Rate limits on login and sign-up to slow down password guessing
 - Documents are saved on disk, so they survive a server restart
 - Streamlit chat with its own login screen, built as a client of the API
-- Measured retrieval accuracy and answer quality (RAGAS), with the weak spots written down
+- Measured retrieval accuracy and answer quality (RAGAS), with a measured before and after for one fix
 
 ## Architecture
 
@@ -190,7 +190,7 @@ flowchart TD
     C --> D
     D --> E["Cross-encoder reranker scores each candidate"]
     E --> F["Keep the best 3"]
-    F --> G["Add neighbouring chunks on the same page"]
+    F --> G["Add neighbouring chunks on the same page,<br/>plus the start of the next page if a winner ends its page"]
     G --> H["Context sent to the model"]
 ```
 
@@ -199,7 +199,9 @@ flowchart TD
 3. **Reranking** reads the question and each candidate together and orders them
    far more accurately than either search alone.
 4. **Neighbour expansion** also takes the chunks just before and after each winner
-   on the same page, so a table is not separated from its heading.
+   on the same page, so a table is not separated from its heading. If a winner is
+   the last chunk on its page, the first chunk of the next page comes too, because
+   a list may continue there.
 
 ```mermaid
 flowchart LR
@@ -247,67 +249,97 @@ Retrieval accuracy only says whether the right page was found. To measure the
 answers themselves I ran [RAGAS](https://docs.ragas.io) on 18 questions about one
 28-page document, using the same OpenAI model as the judge.
 
-| Metric | Score | What it asks |
-|---|---|---|
-| Faithfulness | 0.95 | Is every claim in the answer supported by the passages sent to the model? |
-| Context precision | 0.76 | Are the useful passages ranked first, without unrelated ones? |
-| Context recall | 0.93 | Do the retrieved passages contain what a correct answer needs? |
+| Metric | What it asks |
+|---|---|
+| Faithfulness | Is every claim in the answer supported by the passages sent to the model? |
+| Context precision | Are the useful passages ranked first, without unrelated ones? |
+| Context recall | Do the retrieved passages contain what a correct answer needs? |
+
+The first run found a flaw (below). I fixed it and measured again. Because the
+judge is itself a language model, I scored the new answers **twice** to see how
+much the scores move by chance.
+
+| Metric | Before the fix | After, pass 1 | After, pass 2 |
+|---|---|---|---|
+| Faithfulness | 0.952 | 0.883 | 0.924 |
+| Context precision | 0.761 | 0.748 | 0.745 |
+| Context recall | 0.926 | 0.963 | 0.958 |
 
 ```mermaid
 xychart-beta
-    title "RAGAS scores, average of 18 questions"
+    title "RAGAS scores after the fix (average of two passes)"
     x-axis ["Faithfulness", "Context precision", "Context recall"]
     y-axis "score" 0 --> 1
-    bar [0.95, 0.76, 0.93]
+    bar [0.90, 0.75, 0.96]
 ```
 
-What the weak cases showed:
+### The flaw RAGAS found, and the fix
 
-- **A list that crosses a page break loses its end.** Asked for the levels of
-  trademark distinctiveness, the answer stopped at "descriptive" because the last
-  item ("generic") is at the top of the next page, and neighbour expansion only
-  reads the same page. Recall on that question was 0.33.
-- **A table page can be missed.** For the patent examination deadline, the page
-  with the full table was not retrieved. The answer was still correct because
-  another page repeats the 31-month figure, but it left out the 48-month exception.
-- **Precision is the weakest score.** The pipeline sends about six chunks (three
-  winners plus their neighbours), and some of them are unrelated.
-- **The judge is a language model and is noisy.** Two answers that matched their
-  reference word for word still lost some faithfulness points.
+Asked for the levels of trademark distinctiveness, the answer stopped at
+"descriptive". The last item ("generic") sits at the top of the next page, and
+neighbour expansion only read the same page, so recall on that question was 0.33.
+Now, when a winning chunk is the last one on its page, the first chunk of the next
+page is added too. After the fix the answer lists all five levels and cites both
+pages, and recall on that question is 1.0.
+
+### What the numbers say
+
+- **Recall improved by about 0.035**, and almost all of it is that one question.
+  Scoring the same answers twice moved recall by less than 0.01, so this change is
+  real.
+- **Precision dropped by about 0.015.** This is the expected cost: a winner at the
+  end of a page now brings one extra chunk. Two passes agree within 0.003, so this
+  is real too.
+- **Faithfulness is too noisy to compare.** Scoring identical answers twice moved
+  the average by 0.04 and single questions by up to 0.4 (one answer scored 0.6 and
+  then 1.0). I can't say whether the fix changed faithfulness.
+- **One answer scored 0.5 on both passes even though it matches the document word
+  for word.** The judge has its own quirks, so I read low-scoring answers instead of
+  trusting the numbers.
+
+### Still weak
+
+- **A table page can be missed.** For the patent examination deadline the page with
+  the full table was not retrieved. The answer was still correct because another
+  page repeats the 31-month figure, but it left out the 48-month exception. Recall
+  on that question is about 0.3.
+- **Precision is the weakest score (about 0.75).** The pipeline sends several
+  chunks (winners plus neighbours), and some of them are unrelated.
 
 <details>
-<summary>Scores for every question</summary>
+<summary>Scores for every question (after the fix, pass 2)</summary>
 
 | # | Question | Faithfulness | Precision | Recall |
 |---|---|---|---|---|
 | 1 | What does Section 3(d) say? | 1.00 | 1.00 | 1.00 |
 | 2 | How can inventors stop others copying their work? | 1.00 | 1.00 | 1.00 |
-| 3 | What are the main categories of intellectual property? | 0.89 | 0.64 | 1.00 |
-| 4 | How long does copyright last in India? | 0.75 | 0.45 | 1.00 |
-| 5 | How long does a trademark registration last? | 1.00 | 0.75 | 1.00 |
-| 6 | What three conditions must a trade secret meet? | 1.00 | 1.00 | 1.00 |
-| 7 | Does India have a separate law for trade secrets? | 1.00 | 0.72 | 1.00 |
+| 3 | What are the main categories of intellectual property? | 1.00 | 0.64 | 1.00 |
+| 4 | How long does copyright last in India? | 1.00 | 0.42 | 1.00 |
+| 5 | How long does a trademark registration last? | 0.67 | 0.70 | 1.00 |
+| 6 | What three conditions must a trade secret meet? | 1.00 | 0.89 | 1.00 |
+| 7 | Does India have a separate law for trade secrets? | 0.50 | 0.76 | 1.00 |
 | 8 | What is the PCT and does it give a world patent? | 1.00 | 0.70 | 1.00 |
 | 9 | What are the main purposes of the PCT? | 1.00 | 0.77 | 1.00 |
-| 10 | Exclusive versus non-exclusive patent licence | 0.83 | 0.50 | 1.00 |
-| 11 | Levels of trademark distinctiveness | 1.00 | 0.50 | 0.33 |
-| 12 | Publishing a paper before filing a patent | 1.00 | 1.00 | 1.00 |
-| 13 | Industrial property versus copyright registration | 0.67 | 0.70 | 1.00 |
-| 14 | Trade secret versus patent for a formula | 1.00 | 0.93 | 1.00 |
-| 15 | Deadline for the request for examination | 1.00 | 0.83 | 0.33 |
-| 16 | Deadline for the complete specification | 1.00 | 0.95 | 1.00 |
+| 10 | Exclusive versus non-exclusive patent licence | 1.00 | 0.50 | 1.00 |
+| 11 | Levels of trademark distinctiveness | 1.00 | 0.58 | 1.00 |
+| 12 | Publishing a paper before filing a patent | 1.00 | 0.95 | 1.00 |
+| 13 | Industrial property versus copyright registration | 0.80 | 0.70 | 1.00 |
+| 14 | Trade secret versus patent for a formula | 1.00 | 0.87 | 1.00 |
+| 15 | Deadline for the request for examination | 1.00 | 0.83 | 0.25 |
+| 16 | Deadline for the complete specification | 0.67 | 0.85 | 1.00 |
 | 17 | Why an Indian designer cannot use the Hague System | 1.00 | 0.75 | 1.00 |
 | 18 | Term of a Hague design registration | 1.00 | 0.50 | 1.00 |
 
 </details>
 
 Caveats: 18 questions on one document, the same model wrote and judged the answers
-(which tends to flatter it), and most reference answers were drafted with an AI
-assistant from the PDF text. Treat the numbers as a first check, not a benchmark.
-The scores are in `experiments/ragas_scores.json`, and the whole evaluation can be
-re-run with `python -m experiments.collect_answers` and
-`python -m experiments.score_answers`. The scoring step calls the OpenAI model
-many times, so it costs money.
+(which tends to flatter it), the model writes slightly different answers on every
+run, and most reference answers were drafted with an AI assistant from the PDF
+text. Treat the numbers as a first check, not a benchmark. The scores are in
+`experiments/`: `ragas_scores_before.json`, `ragas_scores_after_run1.json` and
+`ragas_scores.json` (the second pass). The evaluation can be re-run with
+`python -m experiments.collect_answers` and `python -m experiments.score_answers`.
+The scoring step calls the OpenAI model many times, so it costs money.
 
 ## Caching
 
@@ -407,6 +439,7 @@ flowchart LR
 | SQLite for users | Zero setup for a project of this size, and easy to swap later |
 | In-memory rate limiter | No extra service needed at this scale, with the trade-offs listed under Limitations |
 | Evaluation in two stages (collect, then score) | Collecting answers is cheap and scoring is not, so I can inspect answers before paying for the judge |
+| Add only the first chunk of the next page | Fixes lists that cross a page break while adding little unrelated text |
 
 ## How it was built
 
@@ -418,7 +451,7 @@ timeline
     Speed : Redis semantic cache : Safe-match checks
     Product : Streamlit chat : FastAPI : User accounts : Saved documents : Chat on the API
     Hardening : Login and sign-up rate limits
-    Quality : RAGAS answer evaluation : Weak spots written down
+    Quality : RAGAS answer evaluation : Page-break fix, measured before and after
 ```
 
 ## Tech stack
@@ -446,7 +479,7 @@ experiments/
   evaluate.py, questions.csv                   retrieval evaluation
   ragas_questions.csv                          questions with reference answers
   collect_answers.py, score_answers.py         RAGAS answer-quality evaluation
-  ragas_scores.json                            the saved scores
+  ragas_scores*.json                           saved scores, before and after the fix
 tests/          automated tests
 ```
 
@@ -476,8 +509,10 @@ answers, so do not use private files with a hosted model.
 
 **Cost:** the OpenAI dashboard showed $0.05 in total (39 requests) after
 development, testing and a 3-question trial of the evaluation. The full
-18-question evaluation was run after that and cost a little more. Embeddings and
-reranking run locally and cost nothing.
+evaluation was then run several times (answers collected twice, scored three
+times) for the before and after comparison. Those runs finished without hitting the
+$1 spending limit I set on the account. Embeddings and reranking run locally and
+cost nothing.
 
 ### Settings in `.env`
 
@@ -527,9 +562,9 @@ giving the seconds to wait.
   the cases I tested.
 - **A table can be split from its heading.** Also reading the neighbouring chunks
   on the same page fixed it.
-- **A list can be split across a page break.** Neighbour expansion stays on one
-  page, so the end of a list on the next page can be lost. RAGAS found this, and
-  my retrieval test did not.
+- **A list can be split across a page break.** My retrieval test did not notice,
+  but RAGAS did. I fixed it and measured the result: recall went up, precision went
+  down a little.
 - **Rewriting every question broke the cache.** The rewriter now leaves complete
   questions unchanged and rewrites only follow-ups.
 - **Merging two searches is not enough.** Hybrid search lowered hit@1 until a
@@ -544,8 +579,9 @@ giving the seconds to wait.
   affecting another.
 - **A test file must start with `test_`.** My limiter tests were silently skipped
   for a while because the file was named wrongly, and the test count gave it away.
-- **Read the low scores, not just the average.** Of the four weakest answers, two
-  showed real pipeline flaws and two looked like noise from the judge model.
+- **A judge model is noisy, so measure the noise.** Scoring the same answers twice
+  moved faithfulness by 0.04 on average. I only trust differences bigger than the
+  noise, and I read the low-scoring answers instead of trusting the numbers.
 
 ## Tests
 
@@ -553,17 +589,17 @@ giving the seconds to wait.
 python -m pytest tests -v
 ```
 
-56 tests at the time of writing. They use fake models, so they cost nothing and
+61 tests at the time of writing. They use fake models, so they cost nothing and
 need no API key.
 
 ## Limitations
 
 - A cache hit still waits for the follow-up rewrite check, so it is faster than a
   new answer but not instant.
-- Lists that cross a page break can lose their last items, because neighbour
-  expansion stays on one page.
-- Retrieval sends some unrelated passages along with the useful ones (context
-  precision 0.76).
+- The page-break fix adds only the first chunk of the next page, so a list that
+  runs over several chunks on the next page could still lose its end.
+- A table page can still be missed by retrieval, and retrieval sends some
+  unrelated passages along with the useful ones (context precision about 0.75).
 - Accounts have no email verification or password reset.
 - Rate limits are kept in memory and reset when the API restarts. Behind a proxy
   all users would share one address, so a real deployment needs the client
@@ -577,8 +613,8 @@ need no API key.
   question after a restart is slower.
 - Scanned PDFs are not supported (no OCR).
 - Answer quality is measured on only 18 questions from one document, with the same
-  model writing and judging the answers (see Answer quality). Treat the numbers as
-  a first check, not a benchmark.
+  model writing and judging the answers, and faithfulness scores are noisy (see
+  Answer quality). Treat the numbers as a first check, not a benchmark.
 - Not containerised or deployed yet.
 
 ## Roadmap
@@ -594,5 +630,5 @@ need no API key.
 - [x] Persistent document storage
 - [x] Login and sign-up rate limiting
 - [x] Answer-quality evaluation (RAGAS)
-- [ ] Neighbour expansion across page breaks
+- [x] Neighbour expansion across page breaks, measured before and after
 - [ ] Docker and deployment

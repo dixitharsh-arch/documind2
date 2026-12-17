@@ -3,11 +3,12 @@ import sys
 from qdrant_client import QdrantClient
 from rank_bm25 import BM25Okapi
 
-from app.generation.llm import complete, get_llm
+from app.generation.llm import MODEL, complete, get_llm
 from app.ingestion.pipeline import ingest
 from app.retrieval.dense import build_index, search
 from app.retrieval.hybrid import keyword_search, tokenize
 from app.retrieval.reranker import rerank
+
 
 SYSTEM_PROMPT = """Answer using ONLY the context.
 Cite the file and page after each point, like (notes.pdf, page 3).
@@ -18,15 +19,29 @@ If the answer is not in the context, reply exactly:
 I could not find the answer in the document."""
 
 
+def starts_next_page(chunk, following):
+    """True if `following` is on the page right after `chunk` (same file, known page numbers)."""
+    if chunk["document_id"] != following["document_id"]:
+        return False
+    page, next_page = chunk["page"], following["page"]
+    return isinstance(page, int) and isinstance(next_page, int) and next_page == page + 1
+
+
 def add_neighbours(chunks, ids):
-    """Also take the chunks just before and after, from the same file and page."""
+    """Also take the chunks just before and after, from the same file and page.
+
+    One exception: when a winner is the last chunk on its page, the chunk that
+    starts the next page is added too, because a list or table may continue there.
+    """
     expanded = []
     for i in ids:
         for j in (i - 1, i, i + 1):
             if not 0 <= j < len(chunks) or j in expanded:
                 continue
             same_file = chunks[j]["document_id"] == chunks[i]["document_id"]
-            if same_file and chunks[j]["page"] == chunks[i]["page"]:
+            same_page = same_file and chunks[j]["page"] == chunks[i]["page"]
+            continues = j == i + 1 and starts_next_page(chunks[i], chunks[j])
+            if same_page or continues:
                 expanded.append(j)
     return [chunks[j] for j in expanded]
 
@@ -62,10 +77,10 @@ def rewrite(llm, history, question):
         return question
     past = "\n".join(history[-3:])
     rewritten = complete(llm, [
-        {"role": "system", "content": "Decide whether the new question needs the earlier "
-         "questions to be understood. If it makes sense on its own, reply with the single "
-         "word SAME. Otherwise reply with a complete version of it. Never answer it."},
-        {"role": "user", "content": f"Earlier questions:\n{past}\n\nNew question: {question}"},
+            {"role": "system", "content": "Decide whether the new question needs the earlier "
+             "questions to be understood. If it makes sense on its own, reply with the single "
+             "word SAME. Otherwise reply with a complete version of it. Never answer it."},
+            {"role": "user", "content": f"Earlier questions:\n{past}\n\nNew question: {question}"},
     ]).strip()
     return question if rewritten.upper().startswith("SAME") else rewritten
 
