@@ -396,6 +396,10 @@ Open the chat, create an account, upload a document and ask a question.
 Passages from your documents are sent to the language model provider to write
 answers, so do not use private files with a hosted model.
 
+**Cost:** during development and testing I used the OpenAI default model for
+11 requests (5,320 tokens), which cost about $0.007 according to the OpenAI usage
+dashboard. Embeddings and reranking run locally and cost nothing.
+
 ### Settings in `.env`
 
 | Setting | Purpose |
