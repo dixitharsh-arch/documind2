@@ -69,6 +69,9 @@ mindmap
       User accounts
       Login rate limits
       Upload checks
+    Measure
+      Retrieval hit rate
+      RAGAS answer quality
 ```
 
 ## Features
@@ -84,6 +87,7 @@ mindmap
 - Rate limits on login and sign-up to slow down password guessing
 - Documents are saved on disk, so they survive a server restart
 - Streamlit chat with its own login screen, built as a client of the API
+- Measured retrieval accuracy and answer quality (RAGAS), with the weak spots written down
 
 ## Architecture
 
@@ -235,7 +239,75 @@ xychart-beta
 
 Combining the two searches alone lowered hit@1, because the merged list was not
 well ordered. The reranker fixed this. This is a small test set and measures
-retrieval only, not answer quality.
+retrieval only, not answer quality. Answer quality is measured separately below.
+
+## Answer quality (RAGAS)
+
+Retrieval accuracy only says whether the right page was found. To measure the
+answers themselves I ran [RAGAS](https://docs.ragas.io) on 18 questions about one
+28-page document, using the same OpenAI model as the judge.
+
+| Metric | Score | What it asks |
+|---|---|---|
+| Faithfulness | 0.95 | Is every claim in the answer supported by the passages sent to the model? |
+| Context precision | 0.76 | Are the useful passages ranked first, without unrelated ones? |
+| Context recall | 0.93 | Do the retrieved passages contain what a correct answer needs? |
+
+```mermaid
+xychart-beta
+    title "RAGAS scores, average of 18 questions"
+    x-axis ["Faithfulness", "Context precision", "Context recall"]
+    y-axis "score" 0 --> 1
+    bar [0.95, 0.76, 0.93]
+```
+
+What the weak cases showed:
+
+- **A list that crosses a page break loses its end.** Asked for the levels of
+  trademark distinctiveness, the answer stopped at "descriptive" because the last
+  item ("generic") is at the top of the next page, and neighbour expansion only
+  reads the same page. Recall on that question was 0.33.
+- **A table page can be missed.** For the patent examination deadline, the page
+  with the full table was not retrieved. The answer was still correct because
+  another page repeats the 31-month figure, but it left out the 48-month exception.
+- **Precision is the weakest score.** The pipeline sends about six chunks (three
+  winners plus their neighbours), and some of them are unrelated.
+- **The judge is a language model and is noisy.** Two answers that matched their
+  reference word for word still lost some faithfulness points.
+
+<details>
+<summary>Scores for every question</summary>
+
+| # | Question | Faithfulness | Precision | Recall |
+|---|---|---|---|---|
+| 1 | What does Section 3(d) say? | 1.00 | 1.00 | 1.00 |
+| 2 | How can inventors stop others copying their work? | 1.00 | 1.00 | 1.00 |
+| 3 | What are the main categories of intellectual property? | 0.89 | 0.64 | 1.00 |
+| 4 | How long does copyright last in India? | 0.75 | 0.45 | 1.00 |
+| 5 | How long does a trademark registration last? | 1.00 | 0.75 | 1.00 |
+| 6 | What three conditions must a trade secret meet? | 1.00 | 1.00 | 1.00 |
+| 7 | Does India have a separate law for trade secrets? | 1.00 | 0.72 | 1.00 |
+| 8 | What is the PCT and does it give a world patent? | 1.00 | 0.70 | 1.00 |
+| 9 | What are the main purposes of the PCT? | 1.00 | 0.77 | 1.00 |
+| 10 | Exclusive versus non-exclusive patent licence | 0.83 | 0.50 | 1.00 |
+| 11 | Levels of trademark distinctiveness | 1.00 | 0.50 | 0.33 |
+| 12 | Publishing a paper before filing a patent | 1.00 | 1.00 | 1.00 |
+| 13 | Industrial property versus copyright registration | 0.67 | 0.70 | 1.00 |
+| 14 | Trade secret versus patent for a formula | 1.00 | 0.93 | 1.00 |
+| 15 | Deadline for the request for examination | 1.00 | 0.83 | 0.33 |
+| 16 | Deadline for the complete specification | 1.00 | 0.95 | 1.00 |
+| 17 | Why an Indian designer cannot use the Hague System | 1.00 | 0.75 | 1.00 |
+| 18 | Term of a Hague design registration | 1.00 | 0.50 | 1.00 |
+
+</details>
+
+Caveats: 18 questions on one document, the same model wrote and judged the answers
+(which tends to flatter it), and most reference answers were drafted with an AI
+assistant from the PDF text. Treat the numbers as a first check, not a benchmark.
+The scores are in `experiments/ragas_scores.json`, and the whole evaluation can be
+re-run with `python -m experiments.collect_answers` and
+`python -m experiments.score_answers`. The scoring step calls the OpenAI model
+many times, so it costs money.
 
 ## Caching
 
@@ -334,6 +406,7 @@ flowchart LR
 | Save chunks as JSON, rebuild the index on demand | Simple and safe to restart, and several uploads in a row build the index only once |
 | SQLite for users | Zero setup for a project of this size, and easy to swap later |
 | In-memory rate limiter | No extra service needed at this scale, with the trade-offs listed under Limitations |
+| Evaluation in two stages (collect, then score) | Collecting answers is cheap and scoring is not, so I can inspect answers before paying for the judge |
 
 ## How it was built
 
@@ -345,13 +418,14 @@ timeline
     Speed : Redis semantic cache : Safe-match checks
     Product : Streamlit chat : FastAPI : User accounts : Saved documents : Chat on the API
     Hardening : Login and sign-up rate limits
+    Quality : RAGAS answer evaluation : Weak spots written down
 ```
 
 ## Tech stack
 
 Python, Streamlit, FastAPI, SQLite, Qdrant (in memory), rank-bm25,
 sentence-transformers (`all-MiniLM-L6-v2`, `ms-marco-MiniLM-L-6-v2`), Redis,
-OpenAI or Groq for answers.
+OpenAI or Groq for answers, RAGAS for evaluation.
 
 ## Project structure
 
@@ -368,7 +442,11 @@ app/
 frontend/
   api_client.py       small client for the API, used by the chat
   streamlit_app.py    Streamlit chat with login screen
-experiments/    retrieval evaluation and questions
+experiments/
+  evaluate.py, questions.csv                   retrieval evaluation
+  ragas_questions.csv                          questions with reference answers
+  collect_answers.py, score_answers.py         RAGAS answer-quality evaluation
+  ragas_scores.json                            the saved scores
 tests/          automated tests
 ```
 
@@ -396,16 +474,17 @@ Open the chat, create an account, upload a document and ask a question.
 Passages from your documents are sent to the language model provider to write
 answers, so do not use private files with a hosted model.
 
-**Cost:** during development and testing I used the OpenAI default model for
-11 requests (5,320 tokens), which cost about $0.007 according to the OpenAI usage
-dashboard. Embeddings and reranking run locally and cost nothing.
+**Cost:** the OpenAI dashboard showed $0.05 in total (39 requests) after
+development, testing and a 3-question trial of the evaluation. The full
+18-question evaluation was run after that and cost a little more. Embeddings and
+reranking run locally and cost nothing.
 
 ### Settings in `.env`
 
 | Setting | Purpose |
 |---|---|
 | `OPENAI_API_KEY` | Key for OpenAI (default provider). Default model `gpt-6.1-terra`, override with `LLM_MODEL`. |
-| `LLM_PROVIDER=groq` and `GROQ_API_KEY` | Use Groq instead (free tier, rate limited). |
+| `LLM_PROVIDER=groq` and `GROQ_API_KEY` | Use Groq instead (free tier, rate limited). The RAGAS scoring script needs OpenAI. |
 | `DOCUMIND_API_URL` | Optional. Where the chat finds the API, default `http://127.0.0.1:8000`. |
 | `DOCUMIND_DATA` | Optional. Folder for saved documents, default `data`. |
 | `JWT_SECRET` | Long random text that signs login tokens. Create one with `python -c "import secrets; print(secrets.token_hex(32))"`. |
@@ -448,6 +527,9 @@ giving the seconds to wait.
   the cases I tested.
 - **A table can be split from its heading.** Also reading the neighbouring chunks
   on the same page fixed it.
+- **A list can be split across a page break.** Neighbour expansion stays on one
+  page, so the end of a list on the next page can be lost. RAGAS found this, and
+  my retrieval test did not.
 - **Rewriting every question broke the cache.** The rewriter now leaves complete
   questions unchanged and rewrites only follow-ups.
 - **Merging two searches is not enough.** Hybrid search lowered hit@1 until a
@@ -462,6 +544,8 @@ giving the seconds to wait.
   affecting another.
 - **A test file must start with `test_`.** My limiter tests were silently skipped
   for a while because the file was named wrongly, and the test count gave it away.
+- **Read the low scores, not just the average.** Of the four weakest answers, two
+  showed real pipeline flaws and two looked like noise from the judge model.
 
 ## Tests
 
@@ -476,6 +560,10 @@ need no API key.
 
 - A cache hit still waits for the follow-up rewrite check, so it is faster than a
   new answer but not instant.
+- Lists that cross a page break can lose their last items, because neighbour
+  expansion stays on one page.
+- Retrieval sends some unrelated passages along with the useful ones (context
+  precision 0.76).
 - Accounts have no email verification or password reset.
 - Rate limits are kept in memory and reset when the API restarts. Behind a proxy
   all users would share one address, so a real deployment needs the client
@@ -488,8 +576,9 @@ need no API key.
 - Search indexes are held in memory and rebuilt after a restart, so the first
   question after a restart is slower.
 - Scanned PDFs are not supported (no OCR).
-- Answer quality is not measured yet. Retrieval is measured on 18 questions from
-  one document, so treat the numbers as a first check, not a benchmark.
+- Answer quality is measured on only 18 questions from one document, with the same
+  model writing and judging the answers (see Answer quality). Treat the numbers as
+  a first check, not a benchmark.
 - Not containerised or deployed yet.
 
 ## Roadmap
@@ -504,5 +593,6 @@ need no API key.
 - [x] Chat UI connected to the API, with login
 - [x] Persistent document storage
 - [x] Login and sign-up rate limiting
-- [ ] Answer-quality evaluation (RAGAS)
+- [x] Answer-quality evaluation (RAGAS)
+- [ ] Neighbour expansion across page breaks
 - [ ] Docker and deployment
