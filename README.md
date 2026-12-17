@@ -507,12 +507,11 @@ Open the chat, create an account, upload a document and ask a question.
 Passages from your documents are sent to the language model provider to write
 answers, so do not use private files with a hosted model.
 
-**Cost:** the OpenAI dashboard showed $0.05 in total (39 requests) after
-development, testing and a 3-question trial of the evaluation. The full
-evaluation was then run several times (answers collected twice, scored three
-times) for the before and after comparison. Those runs finished without hitting the
-$1 spending limit I set on the account. Embeddings and reranking run locally and
-cost nothing.
+**Cost:** the OpenAI dashboard showed $0.71 in total after everything: development,
+testing and all the evaluation runs (answers collected three times and scored four
+times, including two 3-question trials). Most of that was the evaluation, because
+scoring calls the model many times per question. Embeddings and reranking run
+locally and cost nothing.
 
 ### Settings in `.env`
 
@@ -582,6 +581,8 @@ giving the seconds to wait.
 - **A judge model is noisy, so measure the noise.** Scoring the same answers twice
   moved faithfulness by 0.04 on average. I only trust differences bigger than the
   noise, and I read the low-scoring answers instead of trusting the numbers.
+- **Evaluation costs add up.** Scoring cost about $0.2 per full pass, so I set a
+  spending limit first and trial new scripts on three questions.
 
 ## Tests
 
