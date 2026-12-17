@@ -2,6 +2,8 @@
 
 **Ask your documents anything. Get answers you can check.**
 
+![DocuMind chat: a cited answer, then the same question served from the cache](docs/demo.png)
+
 ![Python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-UI-FF4B4B?logo=streamlit&logoColor=white)
@@ -24,19 +26,24 @@ contain the answer.
 
 ```text
 You:      what is plagiarism ?
-DocuMind: Plagiarism is presenting another person's words, ideas or work as
+DocuMind: Plagiarism is presenting another person's words, ideas, or work as
           your own without proper credit. (sample.pdf, page 7)
           Sources (4 passages searched)
+          🧠 New answer · 8.0s · searched: what is plagiarism ?
 
-You:      define plagiarism ?
+You:      what is plagiarism ?
 DocuMind: (same answer)
-          ⚡ Cache hit (similar question, similarity 0.96) · searched: define plagiarism ?
+          ⚡ Cache hit (exact match) · 2.51s · searched: what is plagiarism ?
 ```
 
-The second question is worded differently but means the same thing, so the cache
-reuses the answer instead of paying for another model call. Every answer in the
-chat carries a tag: **🧠 New answer** or a green **⚡ Cache hit**, and the sidebar
-counts how many answers in the current chat came from the cache.
+Every answer in the chat carries a tag: **🧠 New answer** or a green
+**⚡ Cache hit**, and the sidebar counts how many answers in the current chat came
+from the cache. A hit skips the search and the model call that writes the answer.
+(These timings are one run on my laptop, not a benchmark.)
+
+A reworded question is reused only when it is very similar (0.95 or more). In my
+test, "define plagiarism" fell below that, so it got a fresh answer. The cache
+prefers a new answer over a wrong one.
 
 ## What it can do
 
@@ -247,6 +254,10 @@ flowchart TD
     MISS --> STORE["Store with a one hour expiry"]
 ```
 
+A cache hit still pays for the small model call that decides whether a follow-up
+question needs rewriting, which is why a hit took 2.5 seconds, not a fraction of
+one.
+
 Why the extra checks: "advantages of X" and "disadvantages of X" scored 0.937
 similar, higher than a true paraphrase at 0.915. Similarity alone would have
 returned the wrong answer, so the threshold is 0.95 and a guard compares numbers
@@ -438,6 +449,8 @@ The tests use fake models, so they cost nothing and need no API key.
 
 ## Limitations
 
+- A cache hit still waits for the follow-up rewrite check, so it is faster than a
+  new answer but not instant.
 - Accounts have no email verification or password reset.
 - The cache hit counter in the chat counts one chat session, not all time.
 - Saved document text on disk is not encrypted.
