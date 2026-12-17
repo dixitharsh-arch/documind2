@@ -67,6 +67,7 @@ mindmap
     Protect
       Safe semantic cache
       User accounts
+      Login rate limits
       Upload checks
 ```
 
@@ -80,6 +81,7 @@ mindmap
 - Answers cite the file and page
 - Choice of language model: OpenAI (default) or Groq
 - REST API (FastAPI) with user accounts, where each user only sees their own documents
+- Rate limits on login and sign-up to slow down password guessing
 - Documents are saved on disk, so they survive a server restart
 - Streamlit chat with its own login screen, built as a client of the API
 
@@ -270,6 +272,8 @@ stateDiagram-v2
     [*] --> Anonymous
     Anonymous --> LoggedIn: register or login
     Anonymous --> Anonymous: wrong password gives 401
+    Anonymous --> Locked: five wrong passwords
+    Locked --> Anonymous: after 15 minutes
     LoggedIn --> LoggedIn: upload, list, delete, ask
     LoggedIn --> Anonymous: token expires after 8 hours
 ```
@@ -290,6 +294,11 @@ flowchart LR
 ```
 
 - Passwords are stored as salted scrypt hashes, never in plain text.
+- **Rate limiting:** after 5 wrong passwords, that account's login returns
+  `429 Too many attempts` with a `Retry-After` header for 15 minutes, even if the
+  right password is then entered. Unknown emails count too, so the response never
+  reveals which accounts exist. One IP address can create at most 10 accounts per
+  hour. A successful login resets the count.
 - Uploaded documents are saved per user in `data/users/<user id>/`, in files named
   by content hash, so a file name from a user never becomes part of a disk path.
 - Each user has their own documents and search index. One user cannot list, ask
@@ -304,6 +313,7 @@ flowchart LR
 | Redis is down | The app keeps working and skips the cache |
 | The document has no answer | The model replies "I could not find the answer in the document." |
 | The language model call fails | The API returns a clear 502 error, the chat shows the message |
+| Too many wrong passwords | The API returns 429 with the wait time, the chat shows the message |
 | A scanned PDF with no text | A clear message that OCR is not built yet |
 | Unsupported or oversized file | Rejected with 415 or 413 |
 | Two copies of the same file | Indexed once |
@@ -323,6 +333,7 @@ flowchart LR
 | Provider switch in one small file | OpenAI and Groq share the same call shape, so changing provider is one setting |
 | Save chunks as JSON, rebuild the index on demand | Simple and safe to restart, and several uploads in a row build the index only once |
 | SQLite for users | Zero setup for a project of this size, and easy to swap later |
+| In-memory rate limiter | No extra service needed at this scale, with the trade-offs listed under Limitations |
 
 ## How it was built
 
@@ -333,6 +344,7 @@ timeline
     Search : Dense and BM25 : Reranking : Neighbour chunks
     Speed : Redis semantic cache : Safe-match checks
     Product : Streamlit chat : FastAPI : User accounts : Saved documents : Chat on the API
+    Hardening : Login and sign-up rate limits
 ```
 
 ## Tech stack
@@ -345,7 +357,7 @@ OpenAI or Groq for answers.
 
 ```text
 app/
-  auth/         password hashing, login tokens, user accounts
+  auth/         password hashing, login tokens, user accounts, rate limiter
   ingestion/    loaders, cleaning, chunking, pipeline
   embeddings/   local embedding model
   retrieval/    dense search, BM25, reranker
@@ -414,12 +426,15 @@ endpoints need this login.
 | Endpoint | Login needed | What it does |
 |---|---|---|
 | `GET /health` | no | Status |
-| `POST /auth/register` | no | Create an account, returns a token |
-| `POST /auth/login` | no | Log in, returns a token |
+| `POST /auth/register` | no | Create an account, returns a token (10 per IP address per hour) |
+| `POST /auth/login` | no | Log in, returns a token (locked for 15 minutes after 5 wrong passwords) |
 | `POST /documents` | yes | Upload a PDF, DOCX, TXT or CSV (max 20 MB) |
 | `GET /documents` | yes | List your documents |
 | `DELETE /documents/{id}` | yes | Remove one of your documents |
 | `POST /ask` | yes | Ask a question, get an answer with page citations and whether the cache served it (`source`) |
+
+A locked login or a blocked sign-up returns `429` with a `Retry-After` header
+giving the seconds to wait.
 
 ## What I learned
 
@@ -438,6 +453,11 @@ endpoints need this login.
   `SAME` like the real one.
 - **Tests with fake models are worth it.** They cost nothing, run in seconds, and
   guard against serious mistakes such as one user seeing another's documents.
+- **Security features need tests for the unhappy paths.** The rate limiter has
+  tests for locking, resetting after a good login, and one account's lock never
+  affecting another.
+- **A test file must start with `test_`.** My limiter tests were silently skipped
+  for a while because the file was named wrongly, and the test count gave it away.
 
 ## Tests
 
@@ -445,19 +465,24 @@ endpoints need this login.
 python -m pytest tests -v
 ```
 
-The tests use fake models, so they cost nothing and need no API key.
+56 tests at the time of writing. They use fake models, so they cost nothing and
+need no API key.
 
 ## Limitations
 
 - A cache hit still waits for the follow-up rewrite check, so it is faster than a
   new answer but not instant.
 - Accounts have no email verification or password reset.
+- Rate limits are kept in memory and reset when the API restarts. Behind a proxy
+  all users would share one address, so a real deployment needs the client
+  address from a header. The lockout also means someone can lock another person's
+  login for 15 minutes by guessing wrong passwords on purpose.
+- Tokens last 8 hours and cannot be revoked early. Do not expose the API to the
+  internet as it is.
 - The cache hit counter in the chat counts one chat session, not all time.
 - Saved document text on disk is not encrypted.
 - Search indexes are held in memory and rebuilt after a restart, so the first
   question after a restart is slower.
-- Login has no rate limiting, and tokens last 8 hours and cannot be revoked
-  early. Do not expose the API to the internet as it is.
 - Scanned PDFs are not supported (no OCR).
 - Answer quality is not measured yet. Retrieval is measured on 18 questions from
   one document, so treat the numbers as a first check, not a benchmark.
@@ -474,5 +499,6 @@ The tests use fake models, so they cost nothing and need no API key.
 - [x] OpenAI and Groq provider switch
 - [x] Chat UI connected to the API, with login
 - [x] Persistent document storage
+- [x] Login and sign-up rate limiting
 - [ ] Answer-quality evaluation (RAGAS)
 - [ ] Docker and deployment
