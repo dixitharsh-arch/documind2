@@ -10,6 +10,7 @@
 ![Redis](https://img.shields.io/badge/Redis-cache-DC382D?logo=redis&logoColor=white)
 ![Qdrant](https://img.shields.io/badge/Qdrant-vectors-DC244C)
 ![OpenAI](https://img.shields.io/badge/OpenAI-answers-412991?logo=openai&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)
 
 DocuMind reads your PDF, DOCX, TXT and CSV files and answers questions about them.
 Every answer cites the **file and page** it came from, and the source passages are
@@ -72,6 +73,8 @@ mindmap
     Measure
       Retrieval hit rate
       RAGAS answer quality
+    Run
+      Docker Compose
 ```
 
 ## Features
@@ -88,6 +91,7 @@ mindmap
 - Documents are saved on disk, so they survive a server restart
 - Streamlit chat with its own login screen, built as a client of the API
 - Measured retrieval accuracy and answer quality (RAGAS), with a measured before and after for one fix
+- One-command start with Docker Compose (API, chat and Redis)
 
 ## Architecture
 
@@ -440,6 +444,8 @@ flowchart LR
 | In-memory rate limiter | No extra service needed at this scale, with the trade-offs listed under Limitations |
 | Evaluation in two stages (collect, then score) | Collecting answers is cheap and scoring is not, so I can inspect answers before paying for the judge |
 | Add only the first chunk of the next page | Fixes lists that cross a page break while adding little unrelated text |
+| One Docker image for the API and the chat | The same tested code runs in both, and the image is built once |
+| Docker ports bound to `127.0.0.1`, key passed at start-up | Nothing is reachable from other computers, and the key never ends up inside the image |
 
 ## How it was built
 
@@ -452,13 +458,14 @@ timeline
     Product : Streamlit chat : FastAPI : User accounts : Saved documents : Chat on the API
     Hardening : Login and sign-up rate limits
     Quality : RAGAS answer evaluation : Page-break fix, measured before and after
+    Packaging : Docker Compose : Redis host from the environment
 ```
 
 ## Tech stack
 
 Python, Streamlit, FastAPI, SQLite, Qdrant (in memory), rank-bm25,
 sentence-transformers (`all-MiniLM-L6-v2`, `ms-marco-MiniLM-L-6-v2`), Redis,
-OpenAI or Groq for answers, RAGAS for evaluation.
+OpenAI or Groq for answers, RAGAS for evaluation, Docker Compose.
 
 ## Project structure
 
@@ -481,6 +488,7 @@ experiments/
   collect_answers.py, score_answers.py         RAGAS answer-quality evaluation
   ragas_scores*.json                           saved scores, before and after the fix
 tests/          automated tests
+Dockerfile, docker-compose.yml, .dockerignore  container setup
 ```
 
 ## Run it (macOS)
@@ -507,6 +515,29 @@ Open the chat, create an account, upload a document and ask a question.
 Passages from your documents are sent to the language model provider to write
 answers, so do not use private files with a hosted model.
 
+### Run it with Docker
+
+Docker starts the API, the chat and Redis together, so there is nothing else to
+install.
+
+```bash
+cp .env.example .env    # then add your own keys
+docker compose up -d --build
+```
+
+Open http://localhost:8501, create an account and upload a document. Stop it with
+`docker compose down`. Accounts and documents are kept in a Docker volume, so they
+survive a restart; `docker compose down -v` deletes them.
+
+- The ports are bound to `127.0.0.1`, so nothing is reachable from other computers.
+- Your `.env` is passed to the container when it starts and is never copied into
+  the image.
+- The Docker version starts with its own empty database, separate from the `data/`
+  folder on your machine.
+- The image is large (about 4 GB compressed, 11.8 GB on disk). The default PyTorch
+  build includes GPU libraries that this app cannot use, and a CPU-only build would
+  be much smaller. I have not done that yet.
+
 **Cost:** the OpenAI dashboard showed $0.71 in total after everything: development,
 testing and all the evaluation runs (answers collected three times and scored four
 times, including two 3-question trials). Most of that was the evaluation, because
@@ -519,8 +550,9 @@ locally and cost nothing.
 |---|---|
 | `OPENAI_API_KEY` | Key for OpenAI (default provider). Default model `gpt-6.1-terra`, override with `LLM_MODEL`. |
 | `LLM_PROVIDER=groq` and `GROQ_API_KEY` | Use Groq instead (free tier, rate limited). The RAGAS scoring script needs OpenAI. |
-| `DOCUMIND_API_URL` | Optional. Where the chat finds the API, default `http://127.0.0.1:8000`. |
+| `DOCUMIND_API_URL` | Optional. Where the chat finds the API, default `http://127.0.0.1:8000`. Docker sets it to `http://api:8000`. |
 | `DOCUMIND_DATA` | Optional. Folder for saved documents, default `data`. |
+| `REDIS_HOST` | Optional. Where Redis runs, default `localhost`. Docker sets it to `redis`. |
 | `JWT_SECRET` | Long random text that signs login tokens. Create one with `python -c "import secrets; print(secrets.token_hex(32))"`. |
 
 Never commit `.env`. It is listed in `.gitignore`, as is `data/`, which holds
@@ -583,6 +615,10 @@ giving the seconds to wait.
   noise, and I read the low-scoring answers instead of trusting the numbers.
 - **Evaluation costs add up.** Scoring cost about $0.2 per full pass, so I set a
   spending limit first and trial new scripts on three questions.
+- **A safety net can hide a bug.** The cache is built to never break the app, so
+  when it could not reach Redis inside Docker (the host was hard-coded to
+  `localhost`) it quietly did nothing. I only noticed because a repeated question
+  was not a cache hit. The host now comes from `REDIS_HOST`, and a test covers it.
 
 ## Tests
 
@@ -590,7 +626,7 @@ giving the seconds to wait.
 python -m pytest tests -v
 ```
 
-61 tests at the time of writing. They use fake models, so they cost nothing and
+63 tests at the time of writing. They use fake models, so they cost nothing and
 need no API key.
 
 ## Limitations
@@ -616,7 +652,8 @@ need no API key.
 - Answer quality is measured on only 18 questions from one document, with the same
   model writing and judging the answers, and faithfulness scores are noisy (see
   Answer quality). Treat the numbers as a first check, not a benchmark.
-- Not containerised or deployed yet.
+- Not deployed yet. The Docker image is large because it includes GPU libraries
+  the app never uses.
 
 ## Roadmap
 
@@ -632,4 +669,5 @@ need no API key.
 - [x] Login and sign-up rate limiting
 - [x] Answer-quality evaluation (RAGAS)
 - [x] Neighbour expansion across page breaks, measured before and after
-- [ ] Docker and deployment
+- [x] Docker
+- [ ] Deployment
