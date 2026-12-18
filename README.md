@@ -8,8 +8,10 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-UI-FF4B4B?logo=streamlit&logoColor=white)
 ![Redis](https://img.shields.io/badge/Redis-cache-DC382D?logo=redis&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-accounts-4169E1?logo=postgresql&logoColor=white)
 ![Qdrant](https://img.shields.io/badge/Qdrant-vectors-DC244C)
 ![OpenAI](https://img.shields.io/badge/OpenAI-answers-412991?logo=openai&logoColor=white)
+![LangSmith](https://img.shields.io/badge/LangSmith-tracing-1C3C3C)
 ![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)
 
 DocuMind reads your PDF, DOCX, TXT and CSV files and answers questions about them.
@@ -67,12 +69,13 @@ mindmap
       OpenAI or Groq
     Protect
       Safe semantic cache
-      User accounts
+      User accounts in PostgreSQL
       Login rate limits
       Upload checks
     Measure
       Retrieval hit rate
       RAGAS answer quality
+      LangSmith traces
     Run
       Docker Compose
 ```
@@ -87,11 +90,13 @@ mindmap
 - Answers cite the file and page
 - Choice of language model: OpenAI (default) or Groq
 - REST API (FastAPI) with user accounts, where each user only sees their own documents
+- Accounts stored in PostgreSQL (or SQLite for a zero-setup local run)
 - Rate limits on login and sign-up to slow down password guessing
 - Documents are saved on disk, so they survive a server restart
 - Streamlit chat with its own login screen, built as a client of the API
 - Measured retrieval accuracy and answer quality (RAGAS), with a measured before and after for one fix
-- One-command start with Docker Compose (API, chat and Redis)
+- Optional LangSmith tracing, off by default, to see where the time goes
+- One-command start with Docker Compose (API, chat, Redis and PostgreSQL)
 
 ## Architecture
 
@@ -104,7 +109,7 @@ flowchart TB
     ST["Streamlit chat, with login screen"]
     subgraph SERVER["FastAPI server"]
         API["API endpoints"]
-        AUTH["Accounts and login, SQLite"]
+        AUTH["Accounts and login"]
         subgraph CORE["Pipeline"]
             ING["Ingestion"]
             RET["Retrieval and reranking"]
@@ -112,14 +117,17 @@ flowchart TB
         end
     end
     subgraph STORE["Storage"]
+        PG[("PostgreSQL accounts, or SQLite locally")]
         QD[("Qdrant vectors, in memory")]
         BM[("BM25 index, in memory")]
         RD[("Redis cache")]
         DK[("Saved documents on disk")]
     end
     LLM["OpenAI or Groq"]
+    LS["LangSmith traces, optional"]
     ST --> API
     API --> AUTH
+    AUTH --> PG
     API --> ING
     API --> RET
     API --> RD
@@ -130,6 +138,7 @@ flowchart TB
     RET --> BM
     RET --> GEN
     GEN --> LLM
+    API -.-> LS
 ```
 
 ## How a document is ingested
@@ -373,6 +382,37 @@ similar, higher than a true paraphrase at 0.915. Similarity alone would have
 returned the wrong answer, so the threshold is 0.95 and a guard compares numbers
 and negation.
 
+## Tracing with LangSmith (optional)
+
+Every question can be recorded as a trace in [LangSmith](https://smith.langchain.com),
+so I can see where the time goes: the follow-up rewrite, the search, the answer and
+the model call.
+
+![A LangSmith trace of one question](docs/langsmith-trace.png)
+
+In my run, a new answer took 5.9 s. The same question asked again took 2.8 s, and
+its trace has no `retrieve` or `answer` step because the cache served it.
+
+Each question is one `ask` trace with the steps `rewrite`, `retrieve`, `answer`
+and the model call `llm`.
+
+Tracing is **off by default**. To turn it on, add these lines to `.env`:
+
+```text
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=your-key-here
+LANGSMITH_PROJECT=documind
+```
+
+- Only the question, the passages sent to the model and the answer are recorded.
+  The search index, the model client and the full chunk list are never sent.
+- The tests force tracing off, so running them never sends anything.
+- If the `langsmith` package is missing, the app still works.
+
+**Privacy:** with tracing on, the question, the retrieved passages and the answer
+are sent to LangSmith, a third party, in addition to the model provider. Leave
+tracing off for private documents.
+
 ## Accounts and security
 
 ```mermaid
@@ -414,11 +454,32 @@ flowchart LR
 - A wrong email and a wrong password give the same error.
 - Any folder part of an uploaded file name is dropped.
 
+## Accounts in PostgreSQL
+
+User accounts live in PostgreSQL when `DATABASE_URL` is set, which Docker Compose
+does for you. Without it, the app falls back to a local SQLite file, so local
+development and the normal tests need no database.
+
+- Docker Compose runs `postgres:16-alpine` with its own volume (`documind-db`) and
+  a health check. The API starts only after the database is healthy.
+- The database password is generated once and kept only in `.env`
+  (`POSTGRES_PASSWORD`).
+- The 4 PostgreSQL tests run only when `TEST_DATABASE_URL` is set. They use a
+  throwaway schema that is dropped afterwards, so they never touch real accounts.
+  Without a database they are skipped.
+- Accounts survive an API restart (checked by restarting the container and logging
+  in again).
+
+**Warning:** uploaded documents are stored in a separate volume (`documind-data`),
+in folders named by user number. If you ever reset the accounts database, also
+clear that folder, or a new account could inherit an old user's documents.
+
 ## When things go wrong
 
 | Situation | What happens |
 |---|---|
 | Redis is down | The app keeps working and skips the cache |
+| PostgreSQL is down | Sign-up and login fail with an error. Logged-in users can keep asking until their token expires |
 | The document has no answer | The model replies "I could not find the answer in the document." |
 | The language model call fails | The API returns a clear 502 error, the chat shows the message |
 | Too many wrong passwords | The API returns 429 with the wait time, the chat shows the message |
@@ -440,12 +501,13 @@ flowchart LR
 | `SAME` protocol in the rewriter | Rewriting every question broke the cache |
 | Provider switch in one small file | OpenAI and Groq share the same call shape, so changing provider is one setting |
 | Save chunks as JSON, rebuild the index on demand | Simple and safe to restart, and several uploads in a row build the index only once |
-| SQLite for users | Zero setup for a project of this size, and easy to swap later |
+| SQLite by default, PostgreSQL when `DATABASE_URL` is set | Local runs and tests need no database, while Docker gets a real server that several processes can share |
 | In-memory rate limiter | No extra service needed at this scale, with the trade-offs listed under Limitations |
 | Evaluation in two stages (collect, then score) | Collecting answers is cheap and scoring is not, so I can inspect answers before paying for the judge |
 | Add only the first chunk of the next page | Fixes lists that cross a page break while adding little unrelated text |
+| Tracing off by default, recording only chosen inputs | Nothing leaves the machine unless asked, and the search index and model client are never uploaded |
 | One Docker image for the API and the chat | The same tested code runs in both, and the image is built once |
-| Docker ports bound to `127.0.0.1`, key passed at start-up | Nothing is reachable from other computers, and the key never ends up inside the image |
+| Docker ports bound to `127.0.0.1`, keys passed at start-up | Nothing is reachable from other computers, and the keys never end up inside the image |
 
 ## How it was built
 
@@ -459,25 +521,28 @@ timeline
     Hardening : Login and sign-up rate limits
     Quality : RAGAS answer evaluation : Page-break fix, measured before and after
     Packaging : Docker Compose : Redis host from the environment
+    Operations : LangSmith tracing : PostgreSQL for accounts
 ```
 
 ## Tech stack
 
-Python, Streamlit, FastAPI, SQLite, Qdrant (in memory), rank-bm25,
-sentence-transformers (`all-MiniLM-L6-v2`, `ms-marco-MiniLM-L-6-v2`), Redis,
-OpenAI or Groq for answers, RAGAS for evaluation, Docker Compose.
+Python, Streamlit, FastAPI, PostgreSQL (SQLite for local runs), Qdrant (in memory),
+rank-bm25, sentence-transformers (`all-MiniLM-L6-v2`, `ms-marco-MiniLM-L-6-v2`),
+Redis, OpenAI or Groq for answers, RAGAS for evaluation, LangSmith for optional
+tracing, Docker Compose.
 
 ## Project structure
 
 ```text
 app/
-  auth/         password hashing, login tokens, user accounts, rate limiter
+  auth/         password hashing, login tokens, user accounts (PostgreSQL or SQLite), rate limiter
   ingestion/    loaders, cleaning, chunking, pipeline
   embeddings/   local embedding model
   retrieval/    dense search, BM25, reranker
   generation/   prompts, answer and rewrite, model provider switch
   caching/      semantic cache rules and Redis cache
   services/     per-user document library, saved to disk
+  tracing.py    optional LangSmith tracing, off by default
   main.py       FastAPI app
 frontend/
   api_client.py       small client for the API, used by the chat
@@ -510,27 +575,30 @@ python -m uvicorn app.main:app --reload
 python -m streamlit run frontend/streamlit_app.py
 ```
 
-Open the chat, create an account, upload a document and ask a question.
+Open the chat, create an account, upload a document and ask a question. This
+local run keeps accounts in a SQLite file, so no database setup is needed.
 
 Passages from your documents are sent to the language model provider to write
 answers, so do not use private files with a hosted model.
 
 ### Run it with Docker
 
-Docker starts the API, the chat and Redis together, so there is nothing else to
-install.
+Docker starts the API, the chat, Redis and PostgreSQL together, so there is nothing
+else to install.
 
 ```bash
 cp .env.example .env    # then add your own keys
+echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)" >> .env
 docker compose up -d --build
 ```
 
 Open http://localhost:8501, create an account and upload a document. Stop it with
-`docker compose down`. Accounts and documents are kept in a Docker volume, so they
-survive a restart; `docker compose down -v` deletes them.
+`docker compose down`. Accounts (PostgreSQL volume) and documents (data volume) are
+kept in Docker volumes, so they survive a restart; `docker compose down -v` deletes
+both.
 
 - The ports are bound to `127.0.0.1`, so nothing is reachable from other computers.
-- Your `.env` is passed to the container when it starts and is never copied into
+- Your `.env` is passed to the containers when they start and is never copied into
   the image.
 - The Docker version starts with its own empty database, separate from the `data/`
   folder on your machine.
@@ -538,11 +606,11 @@ survive a restart; `docker compose down -v` deletes them.
   build includes GPU libraries that this app cannot use, and a CPU-only build would
   be much smaller. I have not done that yet.
 
-**Cost:** the OpenAI dashboard showed $0.71 in total after everything: development,
-testing and all the evaluation runs (answers collected three times and scored four
-times, including two 3-question trials). Most of that was the evaluation, because
-scoring calls the model many times per question. Embeddings and reranking run
-locally and cost nothing.
+**Cost:** the OpenAI dashboard showed $0.71 in total at the end of the evaluation
+work: development, testing and all the evaluation runs (answers collected three
+times and scored four times, including two 3-question trials). Most of that was the
+evaluation, because scoring calls the model many times per question. Later testing
+added a few cents. Embeddings and reranking run locally and cost nothing.
 
 ### Settings in `.env`
 
@@ -552,15 +620,21 @@ locally and cost nothing.
 | `LLM_PROVIDER=groq` and `GROQ_API_KEY` | Use Groq instead (free tier, rate limited). The RAGAS scoring script needs OpenAI. |
 | `DOCUMIND_API_URL` | Optional. Where the chat finds the API, default `http://127.0.0.1:8000`. Docker sets it to `http://api:8000`. |
 | `DOCUMIND_DATA` | Optional. Folder for saved documents, default `data`. |
+| `DATABASE_URL` | Optional. PostgreSQL URL for accounts. If unset, accounts use SQLite at `DOCUMIND_DB` (default `data/users.db`). Docker sets it for you. |
+| `POSTGRES_PASSWORD` | Docker only. The database password, kept in `.env`. Create one with `openssl rand -hex 16`. |
+| `TEST_DATABASE_URL` | Optional. Turns on the 4 PostgreSQL tests. Use a throwaway database or the Docker one, because the tests only create and drop their own schema. |
 | `REDIS_HOST` | Optional. Where Redis runs, default `localhost`. Docker sets it to `redis`. |
+| `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT` | Optional. Turn on LangSmith tracing (off by default). See the privacy note under Tracing. |
 | `JWT_SECRET` | Long random text that signs login tokens. Create one with `python -c "import secrets; print(secrets.token_hex(32))"`. |
 
 Never commit `.env`. It is listed in `.gitignore`, as is `data/`, which holds
-the user database and the saved documents.
+the saved documents and, in a local run, the SQLite user database.
 
-**Privacy:** the text of uploaded documents is stored in `data/users/` on disk,
-unencrypted. If you delete `data/users.db`, also delete `data/users/`, or a new
-account could be given an old user's id and see that user's documents.
+**Privacy:** the text of uploaded documents is stored in `data/users/` on disk (the
+`documind-data` volume in Docker), unencrypted. If you reset the accounts database
+(delete `data/users.db`, or remove the PostgreSQL volume), also delete the saved
+documents, or a new account could be given an old user's id and see that user's
+documents.
 
 ## API
 
@@ -610,6 +684,8 @@ giving the seconds to wait.
   affecting another.
 - **A test file must start with `test_`.** My limiter tests were silently skipped
   for a while because the file was named wrongly, and the test count gave it away.
+  The same count later exposed the opposite mistake: a duplicate copy of a test file
+  inflated it.
 - **A judge model is noisy, so measure the noise.** Scoring the same answers twice
   moved faithfulness by 0.04 on average. I only trust differences bigger than the
   noise, and I read the low-scoring answers instead of trusting the numbers.
@@ -619,6 +695,12 @@ giving the seconds to wait.
   when it could not reach Redis inside Docker (the host was hard-coded to
   `localhost`) it quietly did nothing. I only noticed because a repeated question
   was not a cache hit. The host now comes from `REDIS_HOST`, and a test covers it.
+- **Tracing should record only what you choose.** The first idea would have sent
+  the whole search index and model client along with each question. Each traced
+  step now lists the inputs to keep, and a test checks that nothing else is sent.
+- **Tests that need a service should skip cleanly.** The PostgreSQL tests run only
+  when a database is available and use a throwaway schema, so a normal test run
+  stays free and can never touch real accounts.
 
 ## Tests
 
@@ -626,8 +708,9 @@ giving the seconds to wait.
 python -m pytest tests -v
 ```
 
-63 tests at the time of writing. They use fake models, so they cost nothing and
-need no API key.
+73 tests at the time of writing (69 without a database; the 4 PostgreSQL tests are
+skipped unless `TEST_DATABASE_URL` is set). They use fake models, so they cost
+nothing and need no API key.
 
 ## Limitations
 
@@ -638,12 +721,17 @@ need no API key.
 - A table page can still be missed by retrieval, and retrieval sends some
   unrelated passages along with the useful ones (context precision about 0.75).
 - Accounts have no email verification or password reset.
+- The accounts table has no migration tool. Changing its columns later would need
+  manual work.
+- Documents are saved on disk, not in the database, so resetting accounts means
+  clearing two places (see Privacy).
 - Rate limits are kept in memory and reset when the API restarts. Behind a proxy
   all users would share one address, so a real deployment needs the client
   address from a header. The lockout also means someone can lock another person's
   login for 15 minutes by guessing wrong passwords on purpose.
 - Tokens last 8 hours and cannot be revoked early. Do not expose the API to the
   internet as it is.
+- With tracing on, document passages go to a third party (LangSmith).
 - The cache hit counter in the chat counts one chat session, not all time.
 - Saved document text on disk is not encrypted.
 - Search indexes are held in memory and rebuilt after a restart, so the first
@@ -670,4 +758,7 @@ need no API key.
 - [x] Answer-quality evaluation (RAGAS)
 - [x] Neighbour expansion across page breaks, measured before and after
 - [x] Docker
+- [x] LangSmith tracing
+- [x] PostgreSQL for accounts
+- [ ] Smaller Docker image (CPU-only PyTorch)
 - [ ] Deployment
