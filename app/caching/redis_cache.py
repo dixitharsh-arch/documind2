@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 
 import redis
 
@@ -15,7 +16,7 @@ def digest(text):
 
 class RedisCache:
     def __init__(self, client=None, threshold=0.95, ttl=3600):
-        self.client = client or redis.Redis(decode_responses=True)
+        self.client = client or redis.Redis(host=os.getenv("REDIS_HOST", "localhost"), decode_responses=True)
         self.threshold = threshold
         self.ttl = ttl
 

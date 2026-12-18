@@ -13,3 +13,8 @@ pdfplumber
 redis
 fakeredis
 ragas
+fastapi==0.168.1
+uvicorn==0.56.0
+python-multipart==0.0.34
+httpx==0.29.0
+PyJWT==2.15.1
