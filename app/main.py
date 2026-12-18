@@ -33,7 +33,7 @@ NO_SUCH_USER = hash_password("not-a-real-password")  # keeps login timing simila
 def get_users():
     global _users
     if _users is None:
-        _users = UserStore(os.getenv("DOCUMIND_DB", "data/users.db"))
+        _users = UserStore(os.getenv("DATABASE_URL") or os.getenv("DOCUMIND_DB", "data/users.db"))
     return _users
 
 
