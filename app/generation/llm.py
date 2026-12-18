@@ -2,6 +2,8 @@ import os
 
 from dotenv import load_dotenv
 
+from app.tracing import traced
+
 load_dotenv()
 
 PROVIDER = os.getenv("LLM_PROVIDER", "openai").lower()  # "groq" or "openai"
@@ -21,6 +23,7 @@ def get_llm():
     return Groq()  # reads GROQ_API_KEY
 
 
+@traced("llm", run_type="llm", keep=("messages",))
 def complete(llm, messages):
     """Ask the model and return its text. Same call for every provider."""
     options = {"model": MODEL, "messages": messages}

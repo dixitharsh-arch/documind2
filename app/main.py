@@ -14,6 +14,7 @@ from app.generation.answer import SYSTEM_PROMPT, answer, rewrite
 from app.generation.llm import MODEL, get_llm
 from app.ingestion.loader import LOADERS
 from app.services.library import Library
+from app.tracing import span
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
@@ -169,17 +170,20 @@ def ask(
     if not library.documents:
         raise HTTPException(409, "Upload a document first.")
     try:
-        standalone = rewrite(llm, request.earlier_questions, request.question)
-        # Answers are reused only for the same user, documents, model and prompt.
-        scope = (user_id, sorted(library.documents), MODEL, SYSTEM_PROMPT)
-        found = cache.get(standalone, scope)
-        if found:
-            (reply, passages), source = found
-        else:
-            passages = library.search(standalone)
-            reply = answer(llm, standalone, passages)
-            cache.put(standalone, scope, (reply, passages))
-            source = "new answer"
+        with span("ask", question=request.question) as run:
+            standalone = rewrite(llm, request.earlier_questions, request.question)
+            # Answers are reused only for the same user, documents, model and prompt.
+            scope = (user_id, sorted(library.documents), MODEL, SYSTEM_PROMPT)
+            found = cache.get(standalone, scope)
+            if found:
+                (reply, passages), source = found
+            else:
+                passages = library.search(standalone)
+                reply = answer(llm, standalone, passages)
+                cache.put(standalone, scope, (reply, passages))
+                source = "new answer"
+            if run:
+                run.add_outputs({"source": source, "answer": reply})
     except Exception as error:
         raise HTTPException(502, f"The language model failed: {error}")
 

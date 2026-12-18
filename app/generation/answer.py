@@ -8,6 +8,7 @@ from app.ingestion.pipeline import ingest
 from app.retrieval.dense import build_index, search
 from app.retrieval.hybrid import keyword_search, tokenize
 from app.retrieval.reranker import rerank
+from app.tracing import traced
 
 
 SYSTEM_PROMPT = """Answer using ONLY the context.
@@ -46,6 +47,7 @@ def add_neighbours(chunks, ids):
     return [chunks[j] for j in expanded]
 
 
+@traced("retrieve", run_type="retriever", keep=("question",))
 def retrieve(question, chunks, store, bm25, top_n=3):
     """Gather candidates two ways, rerank, then widen each winner."""
     dense = [hit.id for hit in search(store, question, k=10)]
@@ -64,6 +66,7 @@ def build_context(passages):
     return "\n\n".join(blocks)
 
 
+@traced("answer", keep=("question", "passages"))
 def answer(llm, question, passages):
     return complete(llm, [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -71,6 +74,7 @@ def answer(llm, question, passages):
     ])
 
 
+@traced("rewrite", keep=("history", "question"))
 def rewrite(llm, history, question):
     """Rewrite only follow-ups. Complete questions are kept exactly."""
     if not history:

@@ -1,3 +1,9 @@
+import os
+
+# Never send traces from tests, even if .env turns tracing on.
+os.environ["LANGSMITH_TRACING"] = "false"
+os.environ["LANGCHAIN_TRACING_V2"] = "false"
+
 from types import SimpleNamespace
 
 import fakeredis
