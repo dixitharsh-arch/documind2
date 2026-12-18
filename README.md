@@ -11,6 +11,7 @@
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-accounts-4169E1?logo=postgresql&logoColor=white)
 ![Qdrant](https://img.shields.io/badge/Qdrant-vectors-DC244C)
 ![OpenAI](https://img.shields.io/badge/OpenAI-answers-412991?logo=openai&logoColor=white)
+![LangGraph](https://img.shields.io/badge/LangGraph-pipeline-1C3C3C)
 ![LangSmith](https://img.shields.io/badge/LangSmith-tracing-1C3C3C)
 ![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)
 
@@ -37,12 +38,17 @@ DocuMind: Plagiarism is presenting another person's words, ideas, or work as
 You:      what is plagiarism ?
 DocuMind: (same answer)
           ⚡ Cache hit (exact match) · 2.51s · searched: what is plagiarism ?
+
+You:      What is the capital of France?
+DocuMind: I could not find the answer in the document.
+          🚫 No relevant passage found · answer step skipped · 2.2s
 ```
 
-Every answer in the chat carries a tag: **🧠 New answer** or a green
-**⚡ Cache hit**, and the sidebar counts how many answers in the current chat came
-from the cache. A hit skips the search and the model call that writes the answer.
-(These timings are one run on my laptop, not a benchmark.)
+Every answer in the chat carries a tag: **🧠 New answer**, a green
+**⚡ Cache hit**, or **🚫 No relevant passage found**, and the sidebar counts how
+many answers in the current chat came from the cache. A hit skips the search and the
+model call that writes the answer. (These timings are single runs on my laptop, not
+a benchmark.)
 
 A reworded question is reused only when it is very similar (0.95 or more). In my
 test, "define plagiarism" fell below that, so it got a fresh answer. The cache
@@ -67,6 +73,8 @@ mindmap
       Follow-up rewrite
       Cited answers
       OpenAI or Groq
+      LangGraph pipeline
+      Relevance gate
     Protect
       Safe semantic cache
       User accounts in PostgreSQL
@@ -86,6 +94,7 @@ mindmap
 - Table-aware PDF parsing
 - Hybrid retrieval (vector search and BM25) with cross-encoder reranking
 - Follow-up questions, rewritten into standalone questions
+- The question flow is a LangGraph graph, with a relevance gate that refuses questions the documents cannot answer, without calling the answering model
 - Exact and semantic answer caching in Redis, with a visible cache-hit tag on every answer
 - Answers cite the file and page
 - Choice of language model: OpenAI (default) or Groq
@@ -110,9 +119,10 @@ flowchart TB
     subgraph SERVER["FastAPI server"]
         API["API endpoints"]
         AUTH["Accounts and login"]
-        subgraph CORE["Pipeline"]
+        subgraph CORE["Pipeline (LangGraph)"]
             ING["Ingestion"]
             RET["Retrieval and reranking"]
+            GATE["Relevance gate"]
             GEN["Answer generation"]
         end
     end
@@ -136,7 +146,8 @@ flowchart TB
     ING --> BM
     RET --> QD
     RET --> BM
-    RET --> GEN
+    RET --> GATE
+    GATE --> GEN
     GEN --> LLM
     API -.-> LS
 ```
@@ -177,10 +188,14 @@ sequenceDiagram
         R-->>A: Stored answer
     else No safe match
         A->>S: Dense and BM25, rerank, add neighbours
-        S-->>A: Passages with file and page
-        A->>M: Context and question
-        M-->>A: Cited answer
-        A->>R: Store answer
+        S-->>A: Passages with file and page, and the best score
+        alt Best score is high enough
+            A->>M: Context and question
+            M-->>A: Cited answer
+            A->>R: Store answer
+        else Best score is too low
+            Note over A: Reply "I could not find the answer", no model call
+        end
     end
     A-->>C: Answer, sources and cache status
     C-->>U: Answer with a cache tag
@@ -190,6 +205,56 @@ The model is told to answer only from the passages, to cite the file and page,
 to treat the passages as reference text and not as instructions, and to reply
 "I could not find the answer in the document." when the context does not contain
 the answer.
+
+## The pipeline as a LangGraph graph
+
+The steps above run as a [LangGraph](https://langchain-ai.github.io/langgraph/)
+graph (`app/pipeline.py`). It has one real branch: the relevance gate.
+
+```mermaid
+flowchart TD
+    S(["start"]) --> RW["rewrite"]
+    RW --> LK["lookup in the cache"]
+    LK -- hit --> E(["end"])
+    LK -- miss --> RT["retrieve and rerank"]
+    RT --> G{"best score at least -4.0?"}
+    G -- relevant --> AN["answer"]
+    G -- weak --> RF["refuse: I could not find the answer"]
+    AN --> ST["store in the cache"]
+    ST --> E
+    RF --> E
+```
+
+**Why a gate and not a retry loop.** My first idea was to retry with a rewritten
+query when retrieval looked weak. But retrieval already put the right page in the top
+three for all 18 questions (hit@3 = 1.00), so a retry would have nothing to fix.
+What the pipeline did lack was a way to refuse a question the document cannot
+answer without paying for a model call.
+
+**Choosing the threshold from a measurement**, not a guess
+(`experiments/score_gap.py`, free to run because everything is local). I compared the
+reranker's best score for 18 questions that are in the document with 10 that are not
+(checked against the document text):
+
+| Questions | Lowest best-score | Highest best-score |
+|---|---|---|
+| 18 in the document | -1.88 | 7.95 |
+| 10 not in the document | -11.19 | -5.29 |
+
+The groups do not overlap, with a gap of 3.4 points. The gate threshold is **-4.0**,
+inside that gap: it keeps all 18 real questions and blocks all 10 unrelated ones. Set
+`RELEVANCE_THRESHOLD` to change it, or `-1000` to turn the gate off.
+
+In one live run on my laptop, two off-topic questions came back in 2.2 s and 2.4 s
+with no answering call, against 5.1 to 6.4 s for new answers. The rest of that time is
+the local search and, for follow-ups, the small rewrite check.
+
+**What this does not show.** It is 28 questions about one document. The unrelated
+questions are clearly unrelated (France, cake, cricket). I did not test questions that
+are related to the topic but not in the document (for example, patent law in another
+country), which would score higher and are not blocked by the gate. The threshold is
+specific to this reranker model. A refused question still lists the passages that
+were searched, so the user can see what was found.
 
 ## Retrieval: the funnel
 
@@ -286,6 +351,10 @@ xychart-beta
     bar [0.90, 0.75, 0.96]
 ```
 
+These scores were measured before the relevance gate was added. The gate only changes
+what happens when the best score is below -4.0, and none of the 18 questions was
+below it, so I expect the same scores, but I did not re-run the evaluation.
+
 ### The flaw RAGAS found, and the fix
 
 Asked for the levels of trademark distinctiveness, the answer stopped at
@@ -359,7 +428,8 @@ The scoring step calls the OpenAI model many times, so it costs money.
 A cached answer is reused only if it is safe. The cache lives in the API, and its
 key includes the user, the user's documents, the model and the prompt, so
 changing any of them never returns an old answer, and one user never receives an
-answer cached for another.
+answer cached for another. A refusal from the relevance gate is not cached, because
+it costs almost nothing to redo.
 
 ```mermaid
 flowchart TD
@@ -394,7 +464,8 @@ In my run, a new answer took 5.9 s. The same question asked again took 2.8 s, an
 its trace has no `retrieve` or `answer` step because the cache served it.
 
 Each question is one `ask` trace with the steps `rewrite`, `retrieve`, `answer`
-and the model call `llm`.
+and the model call `llm`. (The screenshot was taken before the LangGraph pipeline
+was added.)
 
 Tracing is **off by default**. To turn it on, add these lines to `.env`:
 
@@ -405,7 +476,8 @@ LANGSMITH_PROJECT=documind
 ```
 
 - Only the question, the passages sent to the model and the answer are recorded.
-  The search index, the model client and the full chunk list are never sent.
+  The search index, the model client and the full chunk list are never sent: the
+  graph keeps them out of its state, and a test checks it.
 - The tests force tracing off, so running them never sends anything.
 - If the `langsmith` package is missing, the app still works.
 
@@ -481,6 +553,7 @@ clear that folder, or a new account could inherit an old user's documents.
 | Redis is down | The app keeps working and skips the cache |
 | PostgreSQL is down | Sign-up and login fail with an error. Logged-in users can keep asking until their token expires |
 | The document has no answer | The model replies "I could not find the answer in the document." |
+| No passage matches the question at all | The relevance gate replies the same way without calling the answering model, and the chat shows 🚫 |
 | The language model call fails | The API returns a clear 502 error, the chat shows the message |
 | Too many wrong passwords | The API returns 429 with the wait time, the chat shows the message |
 | A scanned PDF with no text | A clear message that OCR is not built yet |
@@ -505,7 +578,10 @@ clear that folder, or a new account could inherit an old user's documents.
 | In-memory rate limiter | No extra service needed at this scale, with the trade-offs listed under Limitations |
 | Evaluation in two stages (collect, then score) | Collecting answers is cheap and scoring is not, so I can inspect answers before paying for the judge |
 | Add only the first chunk of the next page | Fixes lists that cross a page break while adding little unrelated text |
-| Tracing off by default, recording only chosen inputs | Nothing leaves the machine unless asked, and the search index and model client are never uploaded |
+| LangGraph with a relevance gate, not a retry loop | Retrieval was already finding the right page (hit@3 = 1.00), so a retry had nothing to fix, while a gate saves a model call on questions the document cannot answer |
+| Gate threshold taken from a measurement and adjustable | -4.0 sits in a 3.4-point gap between real and unrelated questions, and `RELEVANCE_THRESHOLD` changes it without code |
+| Services stay out of the graph state | Tracing records only plain text and numbers, never the search index or the model client |
+| Tracing off by default, recording only chosen inputs | Nothing leaves the machine unless asked |
 | One Docker image for the API and the chat | The same tested code runs in both, and the image is built once |
 | Docker ports bound to `127.0.0.1`, keys passed at start-up | Nothing is reachable from other computers, and the keys never end up inside the image |
 
@@ -522,14 +598,15 @@ timeline
     Quality : RAGAS answer evaluation : Page-break fix, measured before and after
     Packaging : Docker Compose : Redis host from the environment
     Operations : LangSmith tracing : PostgreSQL for accounts
+    Pipeline : LangGraph graph : Relevance gate, threshold from a measurement
 ```
 
 ## Tech stack
 
-Python, Streamlit, FastAPI, PostgreSQL (SQLite for local runs), Qdrant (in memory),
-rank-bm25, sentence-transformers (`all-MiniLM-L6-v2`, `ms-marco-MiniLM-L-6-v2`),
-Redis, OpenAI or Groq for answers, RAGAS for evaluation, LangSmith for optional
-tracing, Docker Compose.
+Python, Streamlit, FastAPI, LangGraph, PostgreSQL (SQLite for local runs), Qdrant
+(in memory), rank-bm25, sentence-transformers (`all-MiniLM-L6-v2`,
+`ms-marco-MiniLM-L-6-v2`), Redis, OpenAI or Groq for answers, RAGAS for evaluation,
+LangSmith for optional tracing, Docker Compose.
 
 ## Project structure
 
@@ -542,6 +619,7 @@ app/
   generation/   prompts, answer and rewrite, model provider switch
   caching/      semantic cache rules and Redis cache
   services/     per-user document library, saved to disk
+  pipeline.py   the LangGraph graph: rewrite, cache, retrieve, gate, answer
   tracing.py    optional LangSmith tracing, off by default
   main.py       FastAPI app
 frontend/
@@ -551,6 +629,7 @@ experiments/
   evaluate.py, questions.csv                   retrieval evaluation
   ragas_questions.csv                          questions with reference answers
   collect_answers.py, score_answers.py         RAGAS answer-quality evaluation
+  score_gap.py                                 reranker scores for real versus unrelated questions
   ragas_scores*.json                           saved scores, before and after the fix
 tests/          automated tests
 Dockerfile, docker-compose.yml, .dockerignore  container setup
@@ -623,6 +702,7 @@ added a few cents. Embeddings and reranking run locally and cost nothing.
 | `DATABASE_URL` | Optional. PostgreSQL URL for accounts. If unset, accounts use SQLite at `DOCUMIND_DB` (default `data/users.db`). Docker sets it for you. |
 | `POSTGRES_PASSWORD` | Docker only. The database password, kept in `.env`. Create one with `openssl rand -hex 16`. |
 | `TEST_DATABASE_URL` | Optional. Turns on the 4 PostgreSQL tests. Use a throwaway database or the Docker one, because the tests only create and drop their own schema. |
+| `RELEVANCE_THRESHOLD` | Optional. The relevance gate's cut-off for the reranker's best score, default `-4.0`. Use `-1000` to switch the gate off. |
 | `REDIS_HOST` | Optional. Where Redis runs, default `localhost`. Docker sets it to `redis`. |
 | `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT` | Optional. Turn on LangSmith tracing (off by default). See the privacy note under Tracing. |
 | `JWT_SECRET` | Long random text that signs login tokens. Create one with `python -c "import secrets; print(secrets.token_hex(32))"`. |
@@ -654,7 +734,7 @@ endpoints need this login.
 | `POST /documents` | yes | Upload a PDF, DOCX, TXT or CSV (max 20 MB) |
 | `GET /documents` | yes | List your documents |
 | `DELETE /documents/{id}` | yes | Remove one of your documents |
-| `POST /ask` | yes | Ask a question, get an answer with page citations and whether the cache served it (`source`) |
+| `POST /ask` | yes | Ask a question, get an answer with page citations and where it came from (`source`: `new answer`, `exact`, `semantic 0.96` or `no match`) |
 
 A locked login or a blocked sign-up returns `429` with a `Retry-After` header
 giving the seconds to wait.
@@ -701,6 +781,12 @@ giving the seconds to wait.
 - **Tests that need a service should skip cleanly.** The PostgreSQL tests run only
   when a database is available and use a throwaway schema, so a normal test run
   stays free and can never touch real accounts.
+- **Measure before adding a feature.** I planned a retry loop for weak retrieval,
+  but retrieval already found the right page every time, so it would have fixed
+  nothing. Measuring the reranker's scores showed something that did help: a gate
+  that refuses unanswerable questions.
+- **Pick a threshold from the data and keep it adjustable.** The gate's cut-off sits
+  in a measured gap, and an environment setting turns it off or moves it.
 
 ## Tests
 
@@ -708,14 +794,20 @@ giving the seconds to wait.
 python -m pytest tests -v
 ```
 
-73 tests at the time of writing (69 without a database; the 4 PostgreSQL tests are
+82 tests at the time of writing (78 without a database; the 4 PostgreSQL tests are
 skipped unless `TEST_DATABASE_URL` is set). They use fake models, so they cost
-nothing and need no API key.
+nothing and need no API key. The tests switch the relevance gate off so they never
+depend on real reranker scores. The gate's own tests set the threshold explicitly.
 
 ## Limitations
 
 - A cache hit still waits for the follow-up rewrite check, so it is faster than a
   new answer but not instant.
+- The relevance gate was calibrated on one document, 18 real questions and 10
+  clearly unrelated ones, with one reranker model. Questions that are related to the
+  topic but not in the document score higher and are not blocked. A different
+  document or model may need a different `RELEVANCE_THRESHOLD`, and a threshold set
+  too high would wrongly refuse real questions.
 - The page-break fix adds only the first chunk of the next page, so a list that
   runs over several chunks on the next page could still lose its end.
 - A table page can still be missed by retrieval, and retrieval sends some
@@ -739,7 +831,8 @@ nothing and need no API key.
 - Scanned PDFs are not supported (no OCR).
 - Answer quality is measured on only 18 questions from one document, with the same
   model writing and judging the answers, and faithfulness scores are noisy (see
-  Answer quality). Treat the numbers as a first check, not a benchmark.
+  Answer quality). The RAGAS numbers pre-date the relevance gate. Treat them as a
+  first check, not a benchmark.
 - Not deployed yet. The Docker image is large because it includes GPU libraries
   the app never uses.
 
@@ -760,5 +853,6 @@ nothing and need no API key.
 - [x] Docker
 - [x] LangSmith tracing
 - [x] PostgreSQL for accounts
+- [x] LangGraph pipeline with a measured relevance gate
 - [ ] Smaller Docker image (CPU-only PyTorch)
 - [ ] Deployment
